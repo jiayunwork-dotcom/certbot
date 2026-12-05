@@ -1329,6 +1329,23 @@ def certificates(config: configuration.NamespaceConfig,
     cert_manager.certificates(config)
 
 
+def activate(config: configuration.NamespaceConfig,
+             unused_plugins: plugins_disco.PluginsRegistry) -> None:
+    """Activate a certificate version staged with `renew --stage-only`.
+
+    :param config: Configuration object
+    :type config: configuration.NamespaceConfig
+
+    :param unused_plugins: List of plugins (deprecated)
+    :type unused_plugins: plugins_disco.PluginsRegistry
+
+    :returns: `None`
+    :rtype: None
+
+    """
+    cert_manager.activate(config)
+
+
 def revoke(config: configuration.NamespaceConfig,
            unused_plugins: plugins_disco.PluginsRegistry) -> Optional[str]:
     """Revoke a previously obtained certificate.

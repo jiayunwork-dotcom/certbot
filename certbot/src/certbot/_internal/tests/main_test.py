@@ -1419,6 +1419,7 @@ class MainTest(test_util.ConfigTestCase):
         mock_lineage = mock.MagicMock(cert=cert_path, fullchain=chain_path,
                                       cert_path=cert_path, fullchain_path=chain_path)
         mock_lineage.has_pending_deployment.return_value = False
+        mock_lineage.stage_only_enabled = False
         mock_lineage.names.return_value = ['isnot.org']
         mock_lineage.private_key_type = 'ecdsa'
         mock_lineage.elliptic_curve = 'secp256r1'
@@ -1524,6 +1525,63 @@ class MainTest(test_util.ConfigTestCase):
         test_util.make_lineage(self.config.config_dir, 'sample-renewal.conf')
         args = ["renew", "--dry-run", "-tvv"]
         self._test_renewal_common(True, [], args=args, should_renew=True)
+
+    def test_renew_stage_only_verb(self):
+        # `renew --stage-only` archives a new version and records it as
+        # pending without switching the live certificate.
+        from certbot._internal import storage
+        rc_path = test_util.make_lineage(self.config.config_dir, 'sample-renewal.conf')
+        mock_key = mock.MagicMock(pem=b'pem_key')
+        mock_client = mock.MagicMock()
+        mock_client.obtain_certificate.return_value = (b'new_cert', b'new_chain',
+                                                       mock_key, None)
+        args = ['renew', '--stage-only', '--force-renewal',
+                '--cert-name', 'sample-renewal']
+        with mock.patch('certbot._internal.main._init_le_client') as mock_init:
+            mock_init.return_value = mock_client
+            ret, _, _ = self._call_no_clientmock(args)
+        assert ret is None
+        lineage = storage.RenewableCert(rc_path, self.config)
+        assert lineage.stage_only_enabled is True
+        assert lineage.registered_pending_versions() == [2]
+        for kind in storage.ALL_FOUR:
+            assert os.path.exists(os.path.join(lineage.archive_dir, kind + '2.pem'))
+            assert lineage.current_version(kind) == 1
+
+    def test_activate_verb(self):
+        # `activate --archive-version N` switches the live certificate to a
+        # staged version.
+        from certbot._internal import storage
+        rc_path = test_util.make_lineage(self.config.config_dir,
+                                         'sample-renewal-ec.conf', ec=True)
+        archive_dir = os.path.join(self.config.config_dir, 'archive',
+                                   'sample-renewal-ec')
+        for kind in storage.ALL_FOUR:
+            shutil.copyfile(os.path.join(archive_dir, kind + '1.pem'),
+                            os.path.join(archive_dir, kind + '2.pem'))
+        storage.RenewableCert(rc_path, self.config).stage_version(2)
+        future = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30)
+        with mock.patch('certbot._internal.storage.crypto_util.notAfter') as mock_not_after:
+            mock_not_after.return_value = future
+            ret, _, _ = self._call_no_clientmock(
+                ['activate', '--cert-name', 'sample-renewal-ec', '--archive-version', '2'])
+        assert ret is None
+        lineage = storage.RenewableCert(rc_path, self.config)
+        for kind in storage.ALL_FOUR:
+            assert lineage.current_version(kind) == 2
+        assert lineage.registered_pending_versions() == []
+
+    def test_activate_verb_bad_version(self):
+        # An unregistered version exits non-zero and keeps the live certificate.
+        from certbot._internal import storage
+        rc_path = test_util.make_lineage(self.config.config_dir,
+                                         'sample-renewal-ec.conf', ec=True)
+        with pytest.raises(errors.Error):
+            self._call_no_clientmock(
+                ['activate', '--cert-name', 'sample-renewal-ec', '--archive-version', '7'])
+        lineage = storage.RenewableCert(rc_path, self.config)
+        for kind in storage.ALL_FOUR:
+            assert lineage.current_version(kind) == 1
 
     def test_reuse_key(self):
         test_util.make_lineage(self.config.config_dir, 'sample-renewal.conf', ec=False)
@@ -1632,6 +1690,7 @@ class MainTest(test_util.ConfigTestCase):
         with mock.patch('certbot._internal.storage.RenewableCert') as mock_rc:
             mock_lineage = mock.MagicMock()
             mock_lineage.fullchain = "somepath/fullchain.pem"
+            mock_lineage.stage_only_enabled = False
             if renewalparams is not None:
                 mock_lineage.configuration = {'renewalparams': renewalparams}
             if names is not None:

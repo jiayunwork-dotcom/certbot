@@ -80,6 +80,7 @@ CLI_DEFAULTS: Dict[str, Any] = dict(  # pylint: disable=use-dict-literal
     new_key=False,
     disable_renew_updates=False,
     random_sleep_on_renew=True,
+    stage_only=False,
     eab_hmac_key=None,
     eab_kid=None,
     eab_hmac_alg="HS256",
@@ -88,6 +89,7 @@ CLI_DEFAULTS: Dict[str, Any] = dict(  # pylint: disable=use-dict-literal
 
     # Subparsers
     num=None,
+    archive_version=None,
     user_agent=None,
     user_agent_comment=None,
     csr=None,

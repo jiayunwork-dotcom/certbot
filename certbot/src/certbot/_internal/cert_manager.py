@@ -17,6 +17,8 @@ from certbot import crypto_util
 from certbot import errors
 from certbot import ocsp
 from certbot import util
+from certbot._internal import hooks
+from certbot._internal import lock
 from certbot._internal import storage
 from certbot.compat import os
 from certbot.display import util as display_util
@@ -97,6 +99,56 @@ def delete(config: configuration.NamespaceConfig) -> None:
         storage.delete_files(config, certname)
         display_util.notify("Deleted all files relating to certificate {0}."
                             .format(certname))
+
+
+def activate(config: configuration.NamespaceConfig) -> None:
+    """Activate a certificate version previously staged with --stage-only.
+
+    Switches the live symlinks of the certificate named by --cert-name to
+    the archive version given by --archive-version and runs deploy hooks.
+    Reactivating the currently active version succeeds without doing
+    anything. Any other failure leaves the deployed version untouched and
+    exits non-zero.
+
+    :param config: Configuration.
+    :type config: :class:`certbot._internal.configuration.NamespaceConfig`
+
+    """
+    certname = get_certnames(config, "activate")[0]
+    lineage = lineage_for_certname(config, certname)
+    if not lineage:
+        raise errors.ConfigurationError("No existing certificate with name "
+            "{0} found.".format(certname))
+    version = config.archive_version
+    if version is None:
+        raise errors.Error("Please specify the archive version to activate "
+                           "with --archive-version.")
+
+    # Hold a lock on the lineage for the whole switch and the deploy hooks
+    # that follow it, so a concurrent activation cannot switch this
+    # certificate underneath us or move its deployed version backwards.
+    lineage_lock = lock.lock_dir(lineage.archive_dir)
+    try:
+        # Reopen the lineage now that the lock is held. This recovers a
+        # consistent certificate set if a previous activation was
+        # interrupted mid-switch, and picks up any changes made by other
+        # processes before the lock was acquired.
+        lineage = lineage_for_certname(config, certname)
+        if not lineage:
+            raise errors.ConfigurationError("No existing certificate with name "
+                "{0} found.".format(certname))
+        switched = lineage.activate_version(version)
+        if not switched:
+            display_util.notify("Version {0} of certificate {1} is already "
+                                "active; nothing to do.".format(version, certname))
+            return
+        # All four items are live now; run deploy hooks while still holding
+        # the lock so this certificate is not switched again in the meantime.
+        hooks.renew_hook(config, lineage.names(), lineage.live_dir)
+        display_util.notify("Activated version {0} of certificate {1}."
+                            .format(version, certname))
+    finally:
+        lineage_lock.release()
 
 ###################
 # Public Helpers
@@ -313,6 +365,13 @@ def human_readable_cert_info(config: configuration.NamespaceConfig, cert: storag
                     f"    Expiry Date: {valid_string}\n"
                     f"    Certificate Path: {cert.fullchain}\n"
                     f"    Private Key Path: {cert.privkey}")
+    if cert.stage_only_enabled:
+        # All fields above describe the currently deployed (online)
+        # certificate; these two describe what is staged for activation.
+        pending = cert.activatable_versions()
+        pending_string = ", ".join(str(v) for v in pending) if pending else "none"
+        certinfo.append(f"\n    Active Version: {cert.current_version('cert')}\n"
+                        f"    Pending Versions: {pending_string}")
     return "".join(certinfo)
 
 

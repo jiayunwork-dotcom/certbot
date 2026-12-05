@@ -44,6 +44,15 @@ README = "README"
 CURRENT_VERSION = parse_loose_version(certbot.__version__)
 BASE_PRIVKEY_MODE = 0o600
 
+STAGING_SECTION = "staging"
+"""Name of the renewal config section holding staged-renewal state."""
+
+STAGE_ONLY_KEY = "stage_only"
+"""Key in STAGING_SECTION enabling stage-only renewals for a lineage."""
+
+PENDING_VERSIONS_KEY = "pending_versions"
+"""Key in STAGING_SECTION listing versions staged for later activation."""
+
 # pylint: disable=too-many-lines
 
 
@@ -833,6 +842,11 @@ class RenewableCert(interfaces.RenewableCert):
 
         May need to recover from rare interrupted / crashed states."""
 
+        if self.stage_only_enabled:
+            # In stage-only mode, newer archived versions are staged for
+            # manual activation and must never be deployed automatically,
+            # so a larger archived version cannot replace the deployed one.
+            return True
         if self.has_pending_deployment():
             logger.warning("Found a new certificate /archive/ that was not "
                            "linked to in /live/; fixing...")
@@ -877,14 +891,17 @@ class RenewableCert(interfaces.RenewableCert):
         filename = "{0}{1}.pem".format(kind, version)
         # Relative rather than absolute target directory
         target_directory = os.path.dirname(filesystem.readlink(link))
-        # TODO: it could be safer to make the link first under a temporary
-        #       filename, then unlink the old link, then rename the new link
-        #       to the old link; this ensures that this process is able to
-        #       create symlinks.
         # TODO: we might also want to check consistency of related links
         #       for the other corresponding items
-        os.unlink(link)
-        os.symlink(os.path.join(target_directory, filename), link)
+        # Write the new symlink under a temporary name and atomically rename
+        # it over the existing link, so that the live path can be opened at
+        # all times while the switch is in progress.
+        temp_link = os.path.join(os.path.dirname(link),
+                                 ".{0}.tmp".format(os.path.basename(link)))
+        if os.path.lexists(temp_link):
+            os.unlink(temp_link)
+        os.symlink(os.path.join(target_directory, filename), temp_link)
+        filesystem.replace(temp_link, link)
 
     def update_all_links_to(self, version: int) -> None:
         """Change all member objects to point to the specified version.
@@ -959,6 +976,192 @@ class RenewableCert(interfaces.RenewableCert):
         """
         return ("autorenew" not in self.configuration["renewalparams"] or
                 self.configuration["renewalparams"].as_bool("autorenew"))
+
+    @property
+    def stage_only_enabled(self) -> bool:
+        """Are stage-only renewals enabled for this lineage?
+
+        When enabled, renewals only archive new certificate versions
+        without switching the live symlinks to them; a staged version is
+        deployed later, explicitly, with ``certbot activate``.
+
+        :returns: True if stage-only renewal is enabled
+        :rtype: bool
+
+        """
+        staging = self.configuration.get(STAGING_SECTION)
+        if staging is None or STAGE_ONLY_KEY not in staging:
+            return False
+        return staging.as_bool(STAGE_ONLY_KEY)
+
+    def registered_pending_versions(self) -> List[int]:
+        """Which versions are registered as staged for later activation?
+
+        Only versions explicitly recorded in the renewal configuration are
+        returned; archived versions that merely exist on disk are never
+        considered staged.
+
+        :returns: the registered pending versions, in ascending order
+        :rtype: `list` of `int`
+
+        """
+        staging = self.configuration.get(STAGING_SECTION)
+        if staging is None:
+            return []
+        raw = staging.get(PENDING_VERSIONS_KEY, [])
+        if isinstance(raw, str):
+            raw = [raw] if raw.strip() else []
+        versions = set()
+        for item in raw:
+            try:
+                versions.add(int(item))
+            except (TypeError, ValueError):
+                logger.warning("Ignoring unparseable pending version %r in %s.",
+                               item, self.configfile.filename)
+        return sorted(versions)
+
+    def _write_staging_params(self, pending_versions: List[int]) -> None:
+        """Enable stage-only mode and record pending versions on disk.
+
+        :param `list` of `int` pending_versions: versions to record as staged
+
+        """
+        if STAGING_SECTION not in self.configfile:
+            self.configfile[STAGING_SECTION] = {}
+        staging = self.configfile[STAGING_SECTION]
+        staging[STAGE_ONLY_KEY] = True
+        staging[PENDING_VERSIONS_KEY] = [str(v) for v in sorted(pending_versions)]
+        self.configfile.write()
+        self.configuration = self.configfile
+
+    def _archive_item_path(self, kind: str, version: int) -> str:
+        """Path to the archived item of the given kind and version."""
+        return os.path.join(self.archive_dir, "{0}{1}.pem".format(kind, version))
+
+    def _version_fully_archived(self, version: int) -> bool:
+        """Do all four items exist in the archive for the given version?"""
+        return all(os.path.exists(self._archive_item_path(kind, version))
+                   for kind in ALL_FOUR)
+
+    def stage_version(self, version: int) -> None:
+        """Register an archived version as pending and enable stage-only mode.
+
+        The mode switch and the pending version are written to the renewal
+        configuration only once cert, privkey, chain, and fullchain for the
+        version are all present in the archive.
+
+        :param int version: the archived version to stage
+
+        :raises .CertStorageError: if any of the four items is missing
+
+        """
+        if not self._version_fully_archived(version):
+            raise errors.CertStorageError(
+                "Cannot stage version {0} of certificate {1}: cert, privkey, "
+                "chain, and fullchain must all be archived first.".format(
+                    version, self.lineagename))
+        pending = self.registered_pending_versions()
+        if version not in pending:
+            pending.append(version)
+        self._write_staging_params(pending)
+        logger.info("Certificate %s: version %d archived for later activation.",
+                    self.lineagename, version)
+
+    def activatable_versions(self) -> List[int]:
+        """Which staged versions could be activated right now?
+
+        A version is activatable if it is registered as pending, all four
+        of its items exist in the archive, its certificate expires later
+        than the current time, and its number is greater than the currently
+        deployed version.
+
+        :returns: the activatable versions, in ascending order
+        :rtype: `list` of `int`
+
+        """
+        if not self.stage_only_enabled:
+            return []
+        current = self.current_version("cert")
+        if current is None:
+            return []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        activatable = []
+        for version in self.registered_pending_versions():
+            if version <= current:
+                continue
+            if not self._version_fully_archived(version):
+                continue
+            try:
+                expiry = crypto_util.notAfter(self._archive_item_path("cert", version))
+            except Exception:  # pylint: disable=broad-except
+                logger.debug("Could not parse staged certificate version %d of %s.",
+                             version, self.lineagename, exc_info=True)
+                continue
+            if expiry <= now:
+                continue
+            activatable.append(version)
+        return activatable
+
+    def activate_version(self, version: int) -> bool:
+        """Switch the live symlinks of this lineage to the specified version.
+
+        Reactivating the currently active version is a successful no-op.
+        Any other requested version must be registered as pending, have all
+        four items archived, expire later than the current time, and be
+        greater than the currently deployed version; otherwise an error is
+        raised and the deployed version is left untouched.
+
+        Callers should hold a lock on this lineage for the whole activation
+        (including any deploy hooks run afterwards) so that concurrent
+        activations cannot move the deployed version backwards.
+
+        :param int version: the archive version to activate
+
+        :returns: True if the live symlinks were switched, False if the
+            requested version was already active
+        :rtype: bool
+
+        :raises .CertStorageError: if the version cannot be activated
+
+        """
+        current_versions = {kind: self.current_version(kind) for kind in ALL_FOUR}
+        if all(v == version for v in current_versions.values()):
+            logger.info("Certificate %s: version %d is already active.",
+                        self.lineagename, version)
+            return False
+
+        if version not in self.registered_pending_versions():
+            raise errors.CertStorageError(
+                "Version {0} of certificate {1} is not a registered staged "
+                "version (registered: {2}).".format(
+                    version, self.lineagename,
+                    ", ".join(str(v) for v in self.registered_pending_versions()) or "none"))
+        if not self._version_fully_archived(version):
+            raise errors.CertStorageError(
+                "Cannot activate version {0} of certificate {1}: cert, privkey, "
+                "chain, and fullchain must all be present in the archive.".format(
+                    version, self.lineagename))
+        expiry = crypto_util.notAfter(self._archive_item_path("cert", version))
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if expiry <= now:
+            raise errors.CertStorageError(
+                "Cannot activate version {0} of certificate {1}: it expired on "
+                "{2}.".format(version, self.lineagename, expiry))
+        current = current_versions["cert"]
+        if current is None or version <= current:
+            raise errors.CertStorageError(
+                "Cannot activate version {0} of certificate {1}: it is not "
+                "greater than the currently active version {2}.".format(
+                    version, self.lineagename, current))
+
+        self.update_all_links_to(version)
+
+        pending = self.registered_pending_versions()
+        if version in pending:
+            pending.remove(version)
+        self._write_staging_params(pending)
+        logger.info("Certificate %s: activated version %d.", self.lineagename, version)
+        return True
 
     @classmethod
     def new_lineage(cls, lineagename: str, cert: bytes, privkey: bytes, chain: bytes,
@@ -1204,6 +1407,13 @@ class RenewableCert(interfaces.RenewableCert):
         versions_to_delete = set(self.available_versions("cert"))
         versions_to_delete -= set(range(current_version,
                                         current_version - 1 - num_prior_certs_to_keep, -1))
+        # Never delete the currently deployed version, which may lag behind
+        # the latest archived version in stage-only mode, nor versions
+        # registered as pending activation.
+        deployed_version = self.current_version("cert")
+        if deployed_version is not None:
+            versions_to_delete.discard(deployed_version)
+        versions_to_delete -= set(self.registered_pending_versions())
         archive = self.archive_dir
 
         # Delete the remaining lineage items kinds for those certificate versions.

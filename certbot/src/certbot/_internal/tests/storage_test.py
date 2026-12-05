@@ -405,15 +405,15 @@ class RenewableCertTests(BaseRenewableCertTest):
             assert self.test_rc.current_version(kind) == 12
 
     def test_update_all_links_to_full_failure(self):
-        def unlink_or_raise(path, real_unlink=os.unlink):
+        def replace_or_raise(src, dst, real_replace=filesystem.replace):
             # pylint: disable=missing-docstring
-            if "fullchain" in os.path.basename(path):
+            if "fullchain" in os.path.basename(dst):
                 raise ValueError
-            real_unlink(path)
+            real_replace(src, dst)
 
         self._write_out_ex_kinds()
-        with mock.patch("certbot._internal.storage.os.unlink") as mock_unlink:
-            mock_unlink.side_effect = unlink_or_raise
+        with mock.patch("certbot._internal.storage.filesystem.replace") as mock_replace:
+            mock_replace.side_effect = replace_or_raise
             with pytest.raises(ValueError):
                 self.test_rc.update_all_links_to(12)
 
@@ -796,6 +796,256 @@ class RenewableCertTests(BaseRenewableCertTest):
             self.test_rc.truncate()
             assert mock_unlink.call_count == 1 * len(ALL_FOUR)
             assert "1.pem" in mock_unlink.call_args_list[0][0][0]
+
+class StageOnlyTest(BaseRenewableCertTest):
+    """Tests for stage-only renewal and activation in certbot._internal.storage."""
+
+    def setUp(self):
+        super().setUp()
+        self.archive_dir = os.path.join(self.config.config_dir, "archive", "example.org")
+        self.live_dir = os.path.join(self.config.config_dir, "live", "example.org")
+
+    def _write_archive(self, kind, ver, value=None):
+        """Write an item directly into the archive without linking to it."""
+        path = os.path.join(self.archive_dir, "{0}{1}.pem".format(kind, ver))
+        with open(path, "wb") as f:
+            f.write(kind.encode('ascii') if value is None else value)
+        return path
+
+    def _deploy(self, ver):
+        """Point all four live symlinks at ver, creating its archive items."""
+        for kind in ALL_FOUR:
+            self._write_out_kind(kind, ver)
+
+    def _reload(self):
+        """Reopen the lineage from disk."""
+        from certbot._internal import storage
+        self.test_rc = storage.RenewableCert(self.config_file.filename, self.config)
+
+    def _enable_staging(self, pending=()):
+        """Write a staging section to the renewal conf and reload."""
+        self.test_rc.configfile["staging"] = {
+            "stage_only": "True",
+            "pending_versions": [str(v) for v in pending],
+        }
+        self.test_rc.configfile.write()
+        self._reload()
+
+    def test_disabled_by_default(self):
+        self._deploy(1)
+        self._reload()
+        assert self.test_rc.stage_only_enabled is False
+        assert self.test_rc.registered_pending_versions() == []
+        assert self.test_rc.activatable_versions() == []
+
+    def test_stage_version_writes_switch_and_pending(self):
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            self._write_archive(kind, 2)
+        self.test_rc.stage_version(2)
+        # The switch and the pending version were written to the renewal conf
+        self._reload()
+        assert self.test_rc.stage_only_enabled is True
+        assert self.test_rc.registered_pending_versions() == [2]
+
+    def test_stage_version_requires_all_four(self):
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            if kind != "chain":
+                self._write_archive(kind, 2)
+        with pytest.raises(errors.CertStorageError):
+            self.test_rc.stage_version(2)
+        # Nothing was persisted
+        self._reload()
+        assert self.test_rc.stage_only_enabled is False
+        assert self.test_rc.registered_pending_versions() == []
+
+    def test_stage_version_appends(self):
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            self._write_archive(kind, 2)
+            self._write_archive(kind, 3)
+        self.test_rc.stage_version(3)
+        self.test_rc.stage_version(2)
+        assert self.test_rc.registered_pending_versions() == [2, 3]
+
+    def test_unregistered_archive_is_not_pending(self):
+        # An archive version that exists on disk but was never registered
+        # must not become pending, even across recovery (reopening).
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            self._write_archive(kind, 2)
+        self._enable_staging()
+        assert self.test_rc.registered_pending_versions() == []
+        assert self.test_rc.activatable_versions() == []
+
+    def test_activatable_versions(self):
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            self._write_archive(kind, 2)
+            self._write_archive(kind, 3)
+        self._enable_staging(pending=[2, 3])
+        future = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30)
+        with mock.patch("certbot._internal.storage.crypto_util.notAfter") as mock_not_after:
+            mock_not_after.return_value = future
+            assert self.test_rc.activatable_versions() == [2, 3]
+            # An expired staged version is not activatable
+            past = future - datetime.timedelta(days=60)
+            mock_not_after.side_effect = (
+                lambda path: past if "cert2" in path else future)
+            assert self.test_rc.activatable_versions() == [3]
+        # A staged version missing an item is not activatable
+        os.unlink(os.path.join(self.archive_dir, "privkey3.pem"))
+        with mock.patch("certbot._internal.storage.crypto_util.notAfter") as mock_not_after:
+            mock_not_after.return_value = future
+            assert self.test_rc.activatable_versions() == [2]
+        # Versions at or below the deployed version are not activatable
+        os.unlink(os.path.join(self.archive_dir, "cert2.pem"))
+        self._deploy(2)
+        self._reload()
+        assert self.test_rc.activatable_versions() == []
+
+    def test_activate_version_success(self):
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            self._write_archive(kind, 2, (kind + "2").encode('ascii'))
+        self._enable_staging(pending=[2])
+        future = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30)
+        with mock.patch("certbot._internal.storage.crypto_util.notAfter") as mock_not_after:
+            mock_not_after.return_value = future
+            assert self.test_rc.activate_version(2) is True
+        # All four live paths now read the version 2 artifacts
+        for kind in ALL_FOUR:
+            assert self.test_rc.current_version(kind) == 2
+            with open(getattr(self.test_rc, kind), "rb") as f:
+                assert f.read() == (kind + "2").encode('ascii')
+        # The activated version is no longer pending; the mode stays on
+        self._reload()
+        assert self.test_rc.stage_only_enabled is True
+        assert self.test_rc.registered_pending_versions() == []
+
+    def test_activate_current_version_is_noop(self):
+        self._deploy(1)
+        self._enable_staging()
+        assert self.test_rc.activate_version(1) is False
+        for kind in ALL_FOUR:
+            assert self.test_rc.current_version(kind) == 1
+
+    def test_activate_unregistered_version_fails(self):
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            self._write_archive(kind, 2)
+        self._enable_staging()
+        with pytest.raises(errors.CertStorageError):
+            self.test_rc.activate_version(2)
+        for kind in ALL_FOUR:
+            assert self.test_rc.current_version(kind) == 1
+
+    def test_activate_incomplete_version_fails(self):
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            if kind != "fullchain":
+                self._write_archive(kind, 2)
+        self._enable_staging(pending=[2])
+        with pytest.raises(errors.CertStorageError):
+            self.test_rc.activate_version(2)
+        for kind in ALL_FOUR:
+            assert self.test_rc.current_version(kind) == 1
+
+    def test_activate_expired_version_fails(self):
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            self._write_archive(kind, 2)
+        self._enable_staging(pending=[2])
+        past = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+        with mock.patch("certbot._internal.storage.crypto_util.notAfter") as mock_not_after:
+            mock_not_after.return_value = past
+            with pytest.raises(errors.CertStorageError):
+                self.test_rc.activate_version(2)
+        for kind in ALL_FOUR:
+            assert self.test_rc.current_version(kind) == 1
+
+    def test_activate_older_version_fails(self):
+        self._deploy(2)
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            self._write_archive(kind, 3, (kind + "3").encode('ascii'))
+        self._enable_staging(pending=[2, 3])
+        future = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30)
+        with mock.patch("certbot._internal.storage.crypto_util.notAfter") as mock_not_after:
+            mock_not_after.return_value = future
+            # Activating 3 then 2 would move the deployed version backwards
+            assert self.test_rc.activate_version(3) is True
+            with pytest.raises(errors.CertStorageError):
+                self.test_rc.activate_version(2)
+        for kind in ALL_FOUR:
+            assert self.test_rc.current_version(kind) == 3
+
+    def test_ensure_deployed_noop_in_stage_only(self):
+        # A larger archived version must not replace the deployed one
+        self._deploy(2)
+        self._deploy(1)
+        self._enable_staging(pending=[2])
+        assert self.test_rc.latest_common_version() == 2
+        assert self.test_rc.ensure_deployed() is True
+        for kind in ALL_FOUR:
+            assert self.test_rc.current_version(kind) == 1
+
+    def test_interrupted_activation_recovers_previous_set(self):
+        # Simulate a crash mid-switch: previous_ links to the old targets
+        # exist and only some of the live links were switched.
+        self._deploy(2)
+        self._deploy(1)
+        for kind in ALL_FOUR:
+            os.symlink(self.test_rc.current_target(kind),
+                       os.path.join(self.live_dir, "previous_{0}.pem".format(kind)))
+        # pylint: disable=protected-access
+        self.test_rc._update_link_to("cert", 2)
+        self.test_rc._update_link_to("privkey", 2)
+        # Reopening the lineage restores the pre-switch set first
+        self._reload()
+        for kind in ALL_FOUR:
+            assert self.test_rc.current_version(kind) == 1
+            assert not os.path.exists(
+                os.path.join(self.live_dir, "previous_{0}.pem".format(kind)))
+
+    def test_interrupted_activation_without_previous_links(self):
+        # Simulate a crash before the previous_ links were fully written:
+        # the live links are untouched and only stray previous_ links remain.
+        self._deploy(1)
+        for kind in ("cert", "privkey"):
+            os.symlink(self.test_rc.current_target(kind),
+                       os.path.join(self.live_dir, "previous_{0}.pem".format(kind)))
+        self._reload()
+        for kind in ALL_FOUR:
+            assert self.test_rc.current_version(kind) == 1
+            assert not os.path.exists(
+                os.path.join(self.live_dir, "previous_{0}.pem".format(kind)))
+
+    def test_update_link_to_is_atomic(self):
+        self._deploy(1)
+        self._write_archive("cert", 2)
+        real_replace = filesystem.replace
+        with mock.patch("certbot._internal.storage.filesystem.replace") as mock_replace:
+            mock_replace.side_effect = real_replace
+            # pylint: disable=protected-access
+            self.test_rc._update_link_to("cert", 2)
+            assert mock_replace.call_count == 1
+        assert self.test_rc.current_version("cert") == 2
+        # No temporary symlinks are left behind in the live directory
+        assert [f for f in os.listdir(self.live_dir) if f.endswith(".tmp")] == []
+
+    def test_truncate_keeps_deployed_and_pending(self):
+        for ver in range(1, 9):
+            self._deploy(ver)
+        self._deploy(1)
+        self._enable_staging(pending=[7])
+        self.test_rc.truncate(num_prior_certs_to_keep=2)
+        # Versions 6-8 are kept as recent history, 1 as the deployed
+        # version and 7 as a pending version; 2-5 are deleted.
+        remaining = self.test_rc.available_versions("cert")
+        assert remaining == [1, 6, 7, 8]
+
 
 class DeleteFilesTest(BaseRenewableCertTest):
     """Tests for certbot._internal.storage.delete_files"""

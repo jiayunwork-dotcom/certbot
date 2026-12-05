@@ -318,11 +318,35 @@ def should_renew(config: configuration.NamespaceConfig,
     if config.dry_run:
         logger.info("Certificate not due for renewal, but simulating renewal for dry run")
         return True
+    if lineage.stage_only_enabled and lineage.activatable_versions():
+        # A staged version that can still be activated exists, so don't
+        # archive yet another one; --force-renewal overrides this.
+        pending = ", ".join(str(v) for v in lineage.activatable_versions())
+        logger.info("Certificate has staged version(s) %s ready for activation; "
+                    "skipping renewal", pending)
+        display_util.notify("Certificate has staged version(s) {0} ready for "
+                            "activation; skipping renewal".format(pending))
+        return False
     if should_autorenew(config, lineage, acme_clients):
         logger.info("Certificate is due for renewal, auto-renewing...")
         return True
     display_util.notify("Certificate not yet due for renewal")
     return False
+
+
+def _renewal_base_version(lineage: storage.RenewableCert) -> int:
+    """Return the version of the cert on which renewal decisions are based.
+
+    For stage-only lineages this is the currently deployed (online) version,
+    since staged versions are not in use; otherwise it is the numerically
+    most recent complete version in the archive.
+
+    """
+    if lineage.stage_only_enabled:
+        deployed = lineage.current_version("cert")
+        if deployed is not None:
+            return deployed
+    return lineage.latest_common_version()
 
 
 def _ari_renewal_time(config: configuration.NamespaceConfig,
@@ -400,7 +424,9 @@ def should_autorenew(config: configuration.NamespaceConfig,
     certificate's remaining lifetime.
 
     Note that this examines the numerically most recent cert version,
-    not the currently deployed version.
+    not the currently deployed version, unless stage-only renewal is
+    enabled for the lineage, in which case the deployed (online) version
+    is examined.
 
     :returns: whether an attempt should now be made to autorenew the
         most current cert version in this lineage
@@ -410,7 +436,8 @@ def should_autorenew(config: configuration.NamespaceConfig,
     if not lineage.autorenewal_is_enabled():
         return False
 
-    cert = lineage.version("cert", lineage.latest_common_version())
+    base_version = _renewal_base_version(lineage)
+    cert = lineage.version("cert", base_version)
     with open(cert, 'rb') as f:
         cert_pem = f.read()
 
@@ -422,7 +449,7 @@ def should_autorenew(config: configuration.NamespaceConfig,
         return True
 
     # Renewals on the basis of revocation
-    if lineage.ocsp_revoked(lineage.latest_common_version()):
+    if lineage.ocsp_revoked(base_version):
         logger.debug("Should renew, certificate is revoked.")
         return True
 
@@ -501,6 +528,17 @@ def _avoid_reuse_key_conflicts(config: configuration.NamespaceConfig,
                 "add --new-key.")
 
 
+def _stage_only_active(config: configuration.NamespaceConfig,
+                       lineage: storage.RenewableCert) -> bool:
+    """Should renewals of this lineage only be archived, not deployed?
+
+    This is the case when the --stage-only flag was given or when a
+    previous staged renewal enabled the mode in the renewal configuration.
+
+    """
+    return bool(getattr(config, "stage_only", False)) or lineage.stage_only_enabled
+
+
 def renew_cert(config: configuration.NamespaceConfig, domains: Optional[List[str]],
                le_client: client.Client, lineage: storage.RenewableCert) -> None:
     """Renew a certificate lineage."""
@@ -518,16 +556,27 @@ def renew_cert(config: configuration.NamespaceConfig, domains: Optional[List[str
     else:
         new_key = None
     new_cert, new_chain, new_key, _ = le_client.obtain_certificate(domains, new_key)
+    stage_only = _stage_only_active(config, lineage)
     if config.dry_run:
         logger.debug("Dry run: skipping updating lineage at %s", os.path.dirname(lineage.cert))
     else:
         prior_version = lineage.latest_common_version()
         # TODO: Check return value of save_successor
-        lineage.save_successor(prior_version, new_cert, new_key.pem, new_chain, config)
-        lineage.update_all_links_to(lineage.latest_common_version())
+        new_version = lineage.save_successor(prior_version, new_cert, new_key.pem, new_chain,
+                                             config)
+        if stage_only:
+            # Stage-only renewals only archive the new version: the switch
+            # and the new pending version are recorded in the renewal
+            # configuration, but the live certificate is not switched and
+            # no deploy hooks are run. The version is deployed later with
+            # `certbot activate`.
+            lineage.stage_version(new_version)
+        else:
+            lineage.update_all_links_to(lineage.latest_common_version())
         lineage.truncate()
 
-    hooks.renew_hook(config, domains, lineage.live_dir)
+    if not stage_only:
+        hooks.renew_hook(config, domains, lineage.live_dir)
 
 
 def report(msgs: Iterable[str], category: str) -> str:
@@ -669,7 +718,7 @@ def handle_renewal_request(config: configuration.NamespaceConfig) -> None:
                     renewed_domains.extend(renewal_candidate.names())
                 else:
                     expiry = crypto_util.notAfter(renewal_candidate.version(
-                        "cert", renewal_candidate.latest_common_version()))
+                        "cert", _renewal_base_version(renewal_candidate)))
                     renew_skipped.append("%s expires on %s" % (renewal_candidate.fullchain,
                                          expiry.strftime("%Y-%m-%d")))
                 # Run updater interface methods

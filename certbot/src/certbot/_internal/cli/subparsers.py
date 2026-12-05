@@ -57,6 +57,14 @@ def _create_subparsers(helpful: "helpful.HelpfulArgumentParser") -> None:
                 "--checkpoints", type=int, metavar="N",
                 default=flag_default("rollback_checkpoints"),
                 help="Revert configuration N number of checkpoints.")
+    helpful.add("activate",
+                "--archive-version", type=int, metavar="N",
+                default=flag_default("archive_version"),
+                help="Activate archive version N of the certificate, previously "
+                     "staged by 'certbot renew --stage-only'. The version must be "
+                     "registered as pending, have all of cert, privkey, chain, and "
+                     "fullchain archived, be unexpired, and be greater than the "
+                     "currently active version.")
     helpful.add("plugins",
                 "--init", action="store_true", default=flag_default("init"),
                 help="Initialize plugins.")

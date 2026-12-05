@@ -13,6 +13,7 @@ from acme import errors as acme_errors
 from certbot import configuration
 from certbot import errors
 from certbot._internal import storage
+from certbot.compat import os
 import certbot.tests.util as test_util
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -469,6 +470,175 @@ class RenewalTest(test_util.ConfigTestCase):
         # Ensure we logged about skipping the ARI check and the underlying exception
         assert any('ARI' in call.args[0] for call in mock_logger.warning.call_args_list)
         assert any(call.kwargs.get('exc_info') for call in mock_logger.debug.call_args_list)
+
+
+class StageOnlyRenewalTest(test_util.ConfigTestCase):
+    """Tests for stage-only renewals in certbot._internal.renewal."""
+
+    def _make_lineage(self, ec=False):
+        """Create a real lineage from the sample archive fixtures."""
+        testfile = 'sample-renewal-ec.conf' if ec else 'sample-renewal.conf'
+        rc_path = test_util.make_lineage(self.config.config_dir, testfile, ec=ec)
+        config = configuration.NamespaceConfig(self.config)
+        return rc_path, storage.RenewableCert(rc_path, config)
+
+    def _mock_le_client(self):
+        le_client = mock.MagicMock()
+        le_client.obtain_certificate.return_value = (
+            b'new_cert', b'new_chain', mock.MagicMock(pem=b'new_key'), None)
+        return le_client
+
+    def _renew(self, lineage):
+        from certbot._internal import renewal
+        with mock.patch('certbot._internal.renewal.hooks.renew_hook') as mock_hook:
+            renewal.renew_cert(self.config, None, self._mock_le_client(), lineage)
+        return mock_hook
+
+    def test_first_stage_only_renewal(self):
+        # --stage-only: the renewal succeeds and all four items are archived,
+        # so the switch and the pending version are written to the renewal
+        # config, but the live certificate is not switched.
+        rc_path, lineage = self._make_lineage()
+        self.config.stage_only = True
+        mock_hook = self._renew(lineage)
+
+        assert mock_hook.call_count == 0
+        for kind in storage.ALL_FOUR:
+            assert os.path.exists(os.path.join(lineage.archive_dir, kind + '2.pem'))
+            # the online certificate is untouched
+            assert lineage.current_version(kind) == 1
+        assert lineage.stage_only_enabled is True
+        assert lineage.registered_pending_versions() == [2]
+        # the state was persisted to the renewal configuration
+        reloaded = storage.RenewableCert(rc_path, configuration.NamespaceConfig(self.config))
+        assert reloaded.stage_only_enabled is True
+        assert reloaded.registered_pending_versions() == [2]
+
+    def test_first_stage_only_renewal_ec(self):
+        # Same as above, with the ECDSA sample archive.
+        rc_path, lineage = self._make_lineage(ec=True)
+        self.config.stage_only = True
+        mock_hook = self._renew(lineage)
+
+        assert mock_hook.call_count == 0
+        for kind in storage.ALL_FOUR:
+            assert lineage.current_version(kind) == 1
+        assert lineage.stage_only_enabled is True
+        assert lineage.registered_pending_versions() == [2]
+        reloaded = storage.RenewableCert(rc_path, configuration.NamespaceConfig(self.config))
+        assert reloaded.stage_only_enabled is True
+        assert reloaded.registered_pending_versions() == [2]
+
+    def test_later_renewals_only_add_pending_versions(self):
+        # Once the mode is on, plain renewals (no flag) keep archiving new
+        # pending versions without switching the online certificate.
+        rc_path, lineage = self._make_lineage()
+        self.config.stage_only = True
+        self._renew(lineage)
+        self.config.stage_only = False
+        mock_hook = self._renew(lineage)
+
+        assert mock_hook.call_count == 0
+        for kind in storage.ALL_FOUR:
+            assert lineage.current_version(kind) == 1
+        reloaded = storage.RenewableCert(rc_path, configuration.NamespaceConfig(self.config))
+        assert reloaded.registered_pending_versions() == [2, 3]
+
+    def test_normal_renewal_unaffected(self):
+        # Without the mode, renewals deploy the new version and run deploy hooks.
+        rc_path, lineage = self._make_lineage()
+        mock_hook = self._renew(lineage)
+
+        assert mock_hook.call_count == 1
+        for kind in storage.ALL_FOUR:
+            assert lineage.current_version(kind) == 2
+        reloaded = storage.RenewableCert(rc_path, configuration.NamespaceConfig(self.config))
+        assert reloaded.stage_only_enabled is False
+        assert reloaded.registered_pending_versions() == []
+
+    def test_dry_run_changes_no_persistent_state(self):
+        rc_path, lineage = self._make_lineage()
+        self.config.stage_only = True
+        self.config.dry_run = True
+        mock_hook = self._renew(lineage)
+
+        assert mock_hook.call_count == 0
+        for kind in storage.ALL_FOUR:
+            assert not os.path.exists(os.path.join(lineage.archive_dir, kind + '2.pem'))
+            assert lineage.current_version(kind) == 1
+        reloaded = storage.RenewableCert(rc_path, configuration.NamespaceConfig(self.config))
+        assert reloaded.stage_only_enabled is False
+        assert reloaded.registered_pending_versions() == []
+
+    def test_should_renew_skips_when_activatable_pending(self):
+        from certbot._internal import renewal
+        mock_lineage = mock.MagicMock()
+        mock_lineage.stage_only_enabled = True
+        mock_lineage.activatable_versions.return_value = [2, 3]
+        with mock.patch('certbot._internal.renewal.should_autorenew') as mock_autorenew:
+            with mock.patch('certbot._internal.renewal.display_util.notify'):
+                assert renewal.should_renew(self.config, mock_lineage, {}) is False
+        assert mock_autorenew.call_count == 0
+
+    def test_should_renew_without_activatable_pending_falls_through(self):
+        from certbot._internal import renewal
+        mock_lineage = mock.MagicMock()
+        mock_lineage.stage_only_enabled = True
+        mock_lineage.activatable_versions.return_value = []
+        with mock.patch('certbot._internal.renewal.should_autorenew') as mock_autorenew:
+            mock_autorenew.return_value = True
+            with mock.patch('certbot._internal.renewal.display_util.notify'):
+                assert renewal.should_renew(self.config, mock_lineage, {}) is True
+
+    def test_should_renew_force_renewal_despite_pending(self):
+        from certbot._internal import renewal
+        self.config.renew_by_default = True
+        mock_lineage = mock.MagicMock()
+        mock_lineage.stage_only_enabled = True
+        mock_lineage.activatable_versions.return_value = [2]
+        assert renewal.should_renew(self.config, mock_lineage, {}) is True
+
+    def test_should_autorenew_judges_online_cert(self):
+        # In stage-only mode, autorenewal is decided from the online
+        # certificate, not the newest archived version.
+        from certbot._internal import renewal
+        rc_path, lineage = self._make_lineage()
+        # The sample cert at version 1 expired in 2016; archive a version 2
+        # with a certificate valid for another 90 days.
+        future_cert = make_cert_with_lifetime(
+            datetime.datetime.now(datetime.timezone.utc), 90)
+        for kind in storage.ALL_FOUR:
+            path = os.path.join(lineage.archive_dir, kind + '2.pem')
+            with open(path, 'wb') as f:
+                f.write(future_cert if kind == 'cert' else b'dummy')
+        lineage.stage_version(2)
+        # Use the default lifetime-based logic with no ARI or OCSP input
+        del lineage.configuration['renew_before_expiry']
+        with mock.patch.object(renewal, '_ari_renewal_time', return_value=None):
+            with mock.patch.object(lineage, 'ocsp_revoked', return_value=False):
+                # stage-only: the online (expired) version 1 says renew
+                assert renewal.should_autorenew(self.config, lineage, {}) is True
+                # without the mode: the latest version 2 says don't renew
+                del lineage.configuration['staging']
+                assert renewal.should_autorenew(self.config, lineage, {}) is False
+
+    @test_util.patch_display_util()
+    @mock.patch('certbot._internal.main.renew_cert')
+    def test_handle_renewal_request_skips_with_pending(self, mock_renew_cert, unused_display):
+        # A lineage with an activatable pending version is skipped by `renew`.
+        from certbot._internal import renewal
+        rc_path, lineage = self._make_lineage()
+        future_cert = make_cert_with_lifetime(
+            datetime.datetime.now(datetime.timezone.utc), 90)
+        for kind in storage.ALL_FOUR:
+            path = os.path.join(lineage.archive_dir, kind + '2.pem')
+            with open(path, 'wb') as f:
+                f.write(future_cert if kind == 'cert' else b'dummy')
+        lineage.stage_version(2)
+
+        with mock.patch('time.sleep'):
+            renewal.handle_renewal_request(self.config)
+        assert mock_renew_cert.call_count == 0
 
 
 class RestoreRequiredConfigElementsTest(test_util.ConfigTestCase):

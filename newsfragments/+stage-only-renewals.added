@@ -1,0 +1,11 @@
+Added `certbot renew --stage-only` and a new `certbot activate` subcommand.
+
+With `--stage-only`, a successful renewal only archives the new certificate
+version and records it as a pending version in the renewal configuration
+instead of switching the live certificate; once enabled for a certificate,
+later renewals keep staging new versions without deploying them, and
+`certbot certificates` shows `Active Version` and `Pending Versions` lines
+for it. `certbot activate --cert-name NAME --archive-version N` switches the
+live symlinks to a registered, complete, unexpired, newer staged version and
+then runs deploy hooks; reactivating the current version is a no-op success,
+and invalid requests fail without touching the deployed version.

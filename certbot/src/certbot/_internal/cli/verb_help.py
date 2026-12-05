@@ -40,6 +40,15 @@ VERB_HELP = [
         "usage": ("\n\n  certbot certificates [options] ...\n\n"
                   "Print information about the status of certificates managed by Certbot.")
     }),
+    ("activate", {
+        "short": "Activate a certificate version staged with --stage-only",
+        "opts": "Options for activating a staged certificate version",
+        "usage": ("\n\n  certbot activate --cert-name CERTNAME --archive-version N\n\n"
+                  "Switch the live certificate of the given name to archive version N, "
+                  "previously staged by 'certbot renew --stage-only', and run deploy hooks. "
+                  "Reactivating the currently active version succeeds without changing "
+                  "anything.")
+    }),
     ("delete", {
         "short": "Clean up all files related to a certificate",
         "opts": "Options for deleting a certificate",

@@ -1,6 +1,7 @@
 
 """Tests for certbot._internal.cert_manager."""
 # pylint: disable=protected-access
+import datetime
 import re
 import shutil
 import sys
@@ -278,6 +279,149 @@ class CertificatesTest(BaseCertManagerTest):
         mock_config.certname = "horror"
         out = get_report()
         assert len(re.findall("INVALID:", out)) == 0
+
+
+class ActivateTest(test_util.ConfigTestCase):
+    """Tests for certbot._internal.cert_manager.activate"""
+
+    def setUp(self):
+        super().setUp()
+        from certbot._internal import storage
+        self.rc_path = test_util.make_lineage(
+            self.config.config_dir, 'sample-renewal-ec.conf', ec=True)
+        self.config.certname = 'sample-renewal-ec'
+        self.config.archive_version = 2
+        self.archive_dir = os.path.join(
+            self.config.config_dir, 'archive', 'sample-renewal-ec')
+        # Archive a second version from the sample-archive-ec fixture and
+        # register it as pending.
+        for kind in ALL_FOUR:
+            shutil.copyfile(os.path.join(self.archive_dir, kind + '1.pem'),
+                            os.path.join(self.archive_dir, kind + '2.pem'))
+        config = configuration.NamespaceConfig(self.config)
+        storage.RenewableCert(self.rc_path, config).stage_version(2)
+
+    def _call(self):
+        from certbot._internal import cert_manager
+        cert_manager.activate(self.config)
+
+    def _current_versions(self):
+        from certbot._internal import storage
+        config = configuration.NamespaceConfig(self.config)
+        lineage = storage.RenewableCert(self.rc_path, config)
+        return {kind: lineage.current_version(kind) for kind in ALL_FOUR}
+
+    @test_util.patch_display_util()
+    @mock.patch('certbot._internal.storage.crypto_util.notAfter')
+    @mock.patch('certbot._internal.cert_manager.hooks.renew_hook')
+    def test_activate_success(self, mock_renew_hook, mock_not_after, mock_util):
+        mock_not_after.return_value = datetime.datetime.now(
+            datetime.timezone.utc) + datetime.timedelta(days=30)
+        self._call()
+        # All four live paths were switched to version 2
+        assert self._current_versions() == {kind: 2 for kind in ALL_FOUR}
+        # Deploy hooks ran once the four items were live
+        assert mock_renew_hook.call_count == 1
+        args = mock_renew_hook.call_args[0]
+        assert args[1] == ['c.encryption-example.com']
+        assert args[2] == os.path.join(self.config.live_dir, 'sample-renewal-ec')
+        # The activated version is no longer pending
+        from certbot._internal import storage
+        config = configuration.NamespaceConfig(self.config)
+        lineage = storage.RenewableCert(self.rc_path, config)
+        assert lineage.registered_pending_versions() == []
+        assert lineage.stage_only_enabled is True
+
+    @test_util.patch_display_util()
+    @mock.patch('certbot._internal.cert_manager.hooks.renew_hook')
+    def test_activate_current_version_is_noop(self, mock_renew_hook, mock_util):
+        # Reactivating the active version succeeds without deploy hooks
+        self.config.archive_version = 1
+        self._call()
+        assert mock_renew_hook.call_count == 0
+        assert self._current_versions() == {kind: 1 for kind in ALL_FOUR}
+
+    @test_util.patch_display_util()
+    @mock.patch('certbot._internal.cert_manager.hooks.renew_hook')
+    def test_activate_unregistered_version_fails(self, mock_renew_hook, mock_util):
+        self.config.archive_version = 5
+        with pytest.raises(errors.Error):
+            self._call()
+        assert mock_renew_hook.call_count == 0
+        assert self._current_versions() == {kind: 1 for kind in ALL_FOUR}
+
+    @test_util.patch_display_util()
+    @mock.patch('certbot._internal.cert_manager.hooks.renew_hook')
+    def test_activate_expired_version_fails(self, mock_renew_hook, mock_util):
+        # The sample-archive-ec certificate expired in 2025
+        with pytest.raises(errors.Error):
+            self._call()
+        assert mock_renew_hook.call_count == 0
+        assert self._current_versions() == {kind: 1 for kind in ALL_FOUR}
+
+    @test_util.patch_display_util()
+    @mock.patch('certbot._internal.cert_manager.hooks.renew_hook')
+    def test_activate_missing_version_fails(self, mock_renew_hook, mock_util):
+        self.config.archive_version = None
+        with pytest.raises(errors.Error):
+            self._call()
+        assert mock_renew_hook.call_count == 0
+        assert self._current_versions() == {kind: 1 for kind in ALL_FOUR}
+
+    @test_util.patch_display_util()
+    @mock.patch('certbot._internal.cert_manager.hooks.renew_hook')
+    def test_activate_unknown_certname_fails(self, mock_renew_hook, mock_util):
+        self.config.certname = 'does-not-exist'
+        with pytest.raises(errors.Error):
+            self._call()
+        assert mock_renew_hook.call_count == 0
+
+
+class CertificatesStageOnlyTest(test_util.ConfigTestCase):
+    """Tests for the stage-only lines of certbot certificates output."""
+
+    def _report(self, cert):
+        from certbot._internal import cert_manager
+        mock_config = mock.MagicMock(certname=None, lineagename=None)
+        return cert_manager._report_human_readable(mock_config, [cert])
+
+    @mock.patch('certbot.crypto_util.get_serial_from_cert')
+    @mock.patch('certbot._internal.cert_manager.ocsp.RevocationChecker.ocsp_revoked')
+    def test_stage_only_lines(self, mock_revoked, mock_serial):
+        mock_revoked.return_value = None
+        mock_serial.return_value = 1234567890
+        cert = mock.MagicMock(lineagename="nameone")
+        cert.target_expiry = datetime.datetime.now(
+            datetime.timezone.utc) + datetime.timedelta(days=30)
+        cert.names.return_value = ["nameone"]
+        cert.is_test_cert = False
+        cert.stage_only_enabled = True
+        cert.current_version.return_value = 3
+        cert.activatable_versions.return_value = [4, 5]
+
+        out = self._report(cert)
+        assert "Active Version: 3" in out
+        assert "Pending Versions: 4, 5" in out
+
+        cert.activatable_versions.return_value = []
+        out = self._report(cert)
+        assert "Pending Versions: none" in out
+
+    @mock.patch('certbot.crypto_util.get_serial_from_cert')
+    @mock.patch('certbot._internal.cert_manager.ocsp.RevocationChecker.ocsp_revoked')
+    def test_no_stage_only_lines_when_disabled(self, mock_revoked, mock_serial):
+        mock_revoked.return_value = None
+        mock_serial.return_value = 1234567890
+        cert = mock.MagicMock(lineagename="nameone")
+        cert.target_expiry = datetime.datetime.now(
+            datetime.timezone.utc) + datetime.timedelta(days=30)
+        cert.names.return_value = ["nameone"]
+        cert.is_test_cert = False
+        cert.stage_only_enabled = False
+
+        out = self._report(cert)
+        assert "Active Version" not in out
+        assert "Pending Versions" not in out
 
 
 class SearchLineagesTest(BaseCertManagerTest):

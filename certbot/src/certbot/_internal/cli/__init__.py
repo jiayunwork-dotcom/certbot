@@ -143,7 +143,7 @@ def prepare_and_parse_args(plugins: plugins_disco.PluginsRegistry, args: List[st
     )
     helpful.add(
         [None, "run", "certonly", "manage", "delete", "certificates",
-         "renew", "enhance", "reconfigure"], "--cert-name", dest="certname",
+         "renew", "enhance", "reconfigure", "activate"], "--cert-name", dest="certname",
         metavar="CERTNAME", default=flag_default("certname"),
         help="Certificate name to apply. This name is used by Certbot for housekeeping "
              "and in file paths; it doesn't affect the content of the certificate itself. "
@@ -469,6 +469,16 @@ def prepare_and_parse_args(plugins: plugins_disco.PluginsRegistry, args: List[st
         "renew", "--no-autorenew", action="store_false",
         default=flag_default("autorenew"), dest="autorenew",
         help="Disable auto renewal of certificates. (default: False)")
+    helpful.add(
+        ["automation", "renew"], "--stage-only", action="store_true",
+        default=flag_default("stage_only"), dest="stage_only",
+        help="When renewing, only archive the new certificate version without "
+             "switching the live certificate to it. The first successful renewal "
+             "with this flag enables staged renewals for the certificate: later "
+             "renewals keep archiving new versions without deploying them, and "
+             "'certbot certificates' shows Active Version and Pending Versions "
+             "for it. Deploy a staged version with 'certbot activate --cert-name "
+             "CERTNAME --archive-version N'. (default: False)")
 
     # Deprecated arguments
     helpful.add_deprecated_argument("--os-packages-only", 0)

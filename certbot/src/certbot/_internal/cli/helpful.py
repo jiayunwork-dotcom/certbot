@@ -46,6 +46,7 @@ class HelpfulArgumentParser:
         from certbot._internal import main
         self.VERBS = {
             "auth": main.certonly,
+            "activate": main.activate,
             "certonly": main.certonly,
             "run": main.run,
             "install": main.install,
