@@ -627,6 +627,76 @@ Follow these steps to safely delete a certificate:
 
      sudo certbot delete --cert-name example.com
 
+Shared certificate material
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Two certificate names can point at the same certificate material, for example
+when two renewal configurations share an ``archive_dir`` or when one lineage's
+live symlinks (or links in a symlink chain) are used by another
+configuration. When deleting ``NAME``, Certbot now checks **all renewal
+configurations that are still present** and follows the same symlink chains it
+uses to read the four files (``cert``, ``chain``, ``fullchain`` and
+``privkey``), regardless of how the paths are spelled (relative targets,
+``..`` components or symlinked parent directories).
+
+As a result:
+
+* ``renewal/NAME.conf`` and NAME's own four live path entries are removed;
+* NAME's archive directory is removed only when none of its paths is still
+  used by another renewal configuration and no other configuration points at
+  that archive directory;
+* if even one path inside NAME's archive is still used by another
+  configuration, NAME's **entire** archive is kept, together with every other
+  configuration's live paths, the links traversed while reading them and the
+  final certificate/key files;
+* any remaining renewal configuration that cannot be read, cannot be parsed,
+  or is missing one of the four file references makes the command fail with a
+  non-zero exit status before any local file is changed.
+
+The same logic runs after ``certbot revoke --cert-name NAME
+--delete-after-revoke``: local cleanup starts only after the CA has confirmed
+the revocation, and answering "No" to the deletion prompt (or omitting the
+flag) leaves all local files untouched.
+
+Recovering an interrupted cleanup
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A cleanup is made resumable by a small state marker in
+``/etc/letsencrypt/cleanup/NAME.json`` (under the configured
+``--config-dir``). The marker is written before files are removed and is
+deleted only after the cleanup has fully finished. While it exists:
+
+* ``certbot certificates`` reports that name only as::
+
+    Cleanup Pending: NAME
+
+  even if ``renewal/NAME.conf`` has already been removed;
+* ``certbot --cert-name NAME renew`` exits non-zero before contacting the
+  CA, so a half-deleted lineage cannot be renewed.
+
+If a cleanup is interrupted by an error or process exit, simply run the same
+delete command again::
+
+  sudo certbot delete --cert-name NAME
+
+The rerun finishes the remaining steps, is idempotent for files already
+removed and **never contacts the CA**. References are re-evaluated against
+the configurations present at that moment: if another configuration started
+using the pending material after the interruption, that material is retained.
+Concurrent cleanups are serialized so their result matches running them one
+after another.
+
+If NAME's renewal configuration was recreated (or changed) after the
+interruption, the rerun refuses to continue with a non-zero exit and keeps
+the new configuration and its material. Inspect the situation, and only
+remove ``/etc/letsencrypt/cleanup/NAME.json`` by hand if you intentionally
+want to discard the pending cleanup state.
+
+A runnable demonstration that builds two lineages sharing the repository's
+archive fixture, performs the shared-archive-safe deletion and replays an
+interrupted cleanup is shipped at
+``certbot/examples/cleanup_recovery_demo.py``.
+
 .. _renewal:
 
 Renewing certificates

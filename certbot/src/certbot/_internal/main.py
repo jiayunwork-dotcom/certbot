@@ -768,14 +768,20 @@ def _delete_if_appropriate(config: configuration.NamespaceConfig) -> None:
     """Does the user want to delete their now-revoked certs? If run in non-interactive mode,
     deleting happens automatically.
 
+    The CA revocation has already succeeded when this is called.  The local
+    cleanup is reference-aware and resumable (see
+    :mod:`certbot._internal.cleanup`): shared archives and live links used by
+    other renewal configurations are preserved instead of aborting or deleting
+    shared material.
+
     :param config: parsed command line arguments
     :type config: configuration.NamespaceConfig
 
     :returns: `None`
     :rtype: None
 
-    :raises errors.Error: If anything goes wrong, including bad user input, if an overlapping
-        archive dir is found for the specified lineage, etc ...
+    :raises errors.Error: If anything goes wrong, including bad user input or
+        an invalid remaining renewal configuration.
     """
     attempt_deletion = config.delete_after_revoke
     if attempt_deletion is None:
@@ -792,26 +798,17 @@ def _delete_if_appropriate(config: configuration.NamespaceConfig) -> None:
     assert config.cert_path
 
     if not config.certname:
-        config.certname = cert_manager.cert_path_to_lineage(config)
-
-    # don't delete if the archive_dir is used by some other lineage
-    archive_dir = storage.full_archive_path(
-            configobj.ConfigObj(
-                storage.renewal_file_for_certname(config, config.certname),
-                encoding='utf-8', default_encoding='utf-8'),
-            config, config.certname)
-    try:
-        cert_manager.match_and_check_overlaps(config, [lambda x: archive_dir],
-                                              lambda x: x.archive_dir, lambda x: x.lineagename)
-    except errors.OverlappingMatchFound:
-        logger.warning("Not deleting revoked certificates due to overlapping archive dirs. "
-                       "More than one certificate is using %s", archive_dir)
-        return
-    except Exception as e:
-        msg = ('config.default_archive_dir: {0}, config.live_dir: {1}, archive_dir: {2},'
-               'original exception: {3}')
-        msg = msg.format(config.default_archive_dir, config.live_dir, archive_dir, e)
-        raise errors.Error(msg)
+        try:
+            config.certname = cert_manager.cert_path_to_lineage(config)
+        except errors.OverlappingMatchFound:
+            # Revoking by --cert-path whose material is shared by multiple
+            # lineages: we cannot tell which name's cleanup was requested.
+            # Keep all local material and ask the user to use --cert-name.
+            logger.warning("Not deleting revoked certificates because the "
+                           "certificate path matches more than one certificate "
+                           "name. Re-run with --cert-name NAME to perform the "
+                           "reference-aware local cleanup.")
+            return
 
     cert_manager.delete(config)
 

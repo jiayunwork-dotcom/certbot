@@ -788,19 +788,23 @@ class DeleteIfAppropriateTest(test_util.ConfigTestCase):
     @mock.patch('certbot._internal.storage.full_archive_path')
     @mock.patch('certbot._internal.cert_manager.cert_path_to_lineage')
     @test_util.patch_display_util()
-    def test_overlapping_archive_dirs(self, mock_get_utility,
+    def test_shared_archive_does_not_abort_deletion(self, mock_get_utility,
             mock_cert_path_to_lineage, mock_archive,
             mock_match_and_check_overlaps, mock_delete,
             mock_renewal_file_for_certname, mock_warning):
         # pylint: disable = unused-argument
+        # A shared/overlapping archive is now handled by the reference-aware
+        # cleanup inside storage.delete_files; the revoke-delete hook must
+        # still proceed to cert_manager.delete instead of leaving the
+        # revoked configuration behind.
         config = self.config
         config.cert_path = "/some/reasonable/path"
         config.certname = ""
         mock_cert_path_to_lineage.return_value = "example.com"
         mock_match_and_check_overlaps.side_effect = errors.OverlappingMatchFound()
         self._call(config)
-        mock_delete.assert_not_called()
-        assert mock_warning.call_count == 1
+        mock_delete.assert_called_once_with(config)
+        mock_warning.assert_not_called()
 
     @mock.patch('certbot._internal.storage.renewal_file_for_certname')
     @mock.patch('certbot._internal.cert_manager.match_and_check_overlaps')

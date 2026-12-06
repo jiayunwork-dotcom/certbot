@@ -17,6 +17,7 @@ from certbot import crypto_util
 from certbot import errors
 from certbot import ocsp
 from certbot import util
+from certbot._internal import cleanup
 from certbot._internal import hooks
 from certbot._internal import lock
 from certbot._internal import storage
@@ -62,9 +63,23 @@ def certificates(config: configuration.NamespaceConfig) -> None:
     :param config: Configuration.
     :type config: :class:`certbot._internal.configuration.NamespaceConfig`
     """
+    pending_certnames = cleanup.list_pending_certnames(config)
+
+    # A lineage whose cleanup is still pending is reported solely as
+    # "Cleanup Pending: NAME", even if its renewal configuration file has not
+    # been removed yet.  Filter it out of the normal parse/describe scan so a
+    # half-deleted configuration cannot be described (or reported invalid).
+    pending_set = set(pending_certnames)
+    if config.certname and config.certname in pending_set:
+        display_util.notification(cleanup.pending_label(config.certname),
+                                 pause=False, wrap=False)
+        return
+
     parsed_certs = []
     parse_failures = []
     for renewal_file in storage.renewal_conf_files(config):
+        if storage.lineagename_for_filename(renewal_file) in pending_set:
+            continue
         try:
             renewal_candidate = storage.RenewableCert(renewal_file, config)
             crypto_util.verify_renewable_cert(renewal_candidate)
@@ -76,7 +91,7 @@ def certificates(config: configuration.NamespaceConfig) -> None:
             parse_failures.append(renewal_file)
 
     # Describe all the certs
-    _describe_certs(config, parsed_certs, parse_failures)
+    _describe_certs(config, parsed_certs, parse_failures, pending_certnames)
 
 
 def delete(config: configuration.NamespaceConfig) -> None:
@@ -432,13 +447,15 @@ def _report_human_readable(config: configuration.NamespaceConfig,
 
 def _describe_certs(config: configuration.NamespaceConfig,
                     parsed_certs: Iterable[storage.RenewableCert],
-                    parse_failures: Iterable[str]) -> None:
+                    parse_failures: Iterable[str],
+                    pending_certnames: Optional[Iterable[str]] = None) -> None:
     """Print information about the certs we know about"""
     out: List[str] = []
 
     notify = out.append
+    pending = list(pending_certnames or [])
 
-    if not parsed_certs and not parse_failures:
+    if not parsed_certs and not parse_failures and not pending:
         notify("No certificates found.")
     else:
         if parsed_certs:
@@ -449,6 +466,8 @@ def _describe_certs(config: configuration.NamespaceConfig,
             notify("\nThe following renewal configurations "
                "were invalid:")
             notify(_report_lines(parse_failures))
+        for certname in pending:
+            notify(cleanup.pending_label(certname))
 
     display_util.notification("\n".join(out), pause=False, wrap=False)
 

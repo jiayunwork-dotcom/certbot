@@ -865,7 +865,13 @@ def test_revoke_mutual_exclusive_flags(context: IntegrationTestsContext) -> None
 
 
 def test_revoke_multiple_lineages(context: IntegrationTestsContext) -> None:
-    """Test revoke does not delete certs if multiple lineages share the same dir."""
+    """Revoke/delete a lineage sharing an archive dir with another lineage.
+
+    The cleanup is reference-aware: the revoked ``cert1`` configuration and
+    its own live links are removed, but the archive directory shared with
+    ``cert2`` (declared via ``archive_dir`` in both renewal configs) and
+    cert2's configuration and material are preserved.
+    """
     cert1 = context.get_domain('le1')
     context.certbot(['-d', cert1])
 
@@ -892,8 +898,26 @@ def test_revoke_multiple_lineages(context: IntegrationTestsContext) -> None:
         'revoke', '--cert-path', join(context.config_dir, 'live', cert1, 'cert.pem')
     ])
 
+    # cert1's own renewal configuration and live paths are deleted.
+    assert not exists(join(context.config_dir, 'renewal', '{0}.conf'.format(cert1)))
+    assert not exists(join(context.config_dir, 'live', cert1, 'cert.pem'))
+    assert not exists(join(context.config_dir, 'live', cert1, 'privkey.pem'))
+
+    # The shared archive (cert1's archive, also declared by cert2) is kept
+    # wholesale, and cert2's configuration, live links and own archive remain.
+    assert exists(join(context.config_dir, 'archive', cert1, 'cert1.pem'))
+    assert exists(join(context.config_dir, 'archive', cert1, 'privkey1.pem'))
+    assert exists(join(context.config_dir, 'renewal', '{0}.conf'.format(cert2)))
+    assert exists(join(context.config_dir, 'live', cert2, 'cert.pem'))
+    assert exists(join(context.config_dir, 'live', cert2, 'fullchain.pem'))
+    assert exists(join(context.config_dir, 'archive', cert2))
+
     with open(join(context.workspace, 'logs', 'letsencrypt.log'), 'r') as f:
-        assert 'Not deleting revoked certificates due to overlapping archive dirs' in f.read()
+        log = f.read()
+    # The old blanket overlap abort is gone; the cleanup ran and kept the
+    # archive because cert2 still references it.
+    assert 'Not deleting revoked certificates due to overlapping archive dirs' not in log
+    assert 'Keeping archive' in log
 
 
 def test_reconfigure(context: IntegrationTestsContext) -> None:

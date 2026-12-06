@@ -1,0 +1,16 @@
+Made ``certbot delete --cert-name NAME`` and the local cleanup after
+``certbot revoke --cert-name NAME --delete-after-revoke`` reference-aware
+and crash-resumable.
+
+Cleanup now validates every remaining renewal configuration before changing
+files, follows symlink chains with normalized path spellings to detect shared
+certificate material, removes only NAME's own four live paths, and keeps
+NAME's entire archive when any of its paths is still used by another
+configuration (or when another config declares the same archive directory).
+A persistent ``<config_dir>/cleanup/NAME.json`` marker records the pending
+cleanup: ``certbot certificates`` lists ``Cleanup Pending: NAME`` while it
+exists, ``certbot --cert-name NAME renew`` fails before contacting the CA,
+and rerunning ``certbot delete --cert-name NAME`` finishes an interrupted
+cleanup without contacting the CA while re-checking references and refusing
+to overwrite a rebuilt NAME configuration. Concurrent cleanups are serialized
+so their result equals serial execution.

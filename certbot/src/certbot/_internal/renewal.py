@@ -29,6 +29,7 @@ from certbot import crypto_util
 from certbot import errors
 from certbot import util
 from certbot._internal import cli
+from certbot._internal import cleanup
 from certbot._internal import client
 from certbot._internal import constants
 from certbot._internal import hooks
@@ -636,6 +637,12 @@ def _renew_describe_results(config: configuration.NamespaceConfig, renew_success
 def handle_renewal_request(config: configuration.NamespaceConfig) -> None:
     """Examine each lineage; renew if due and report results"""
 
+    # A lineage with an unfinished local cleanup must not be renewed.  This
+    # check happens before any ACME client/contact is created and before any
+    # files are modified.
+    if config.certname:
+        cleanup.ensure_cleanup_not_pending(config, config.certname)
+
     # This is trivially False if config.domains is empty
     if any(domain not in config.webroot_map for domain in config.domains):
         # If more plugins start using cli.add_domains,
@@ -682,6 +689,14 @@ def handle_renewal_request(config: configuration.NamespaceConfig) -> None:
         # Note that this modifies config (to add back the configuration
         # elements from within the renewal configuration file).
         try:
+            if cleanup.is_cleanup_pending(config, lineagename):
+                logger.warning(
+                    "Skipping renewal of %s: cleanup is still pending "
+                    "(%s). Finish it with 'certbot delete --cert-name %s'.",
+                    lineagename, cleanup.pending_label(lineagename), lineagename)
+                renew_skipped.append(
+                    f"{renewal_file} (cleanup pending for {lineagename})")
+                continue
             renewal_candidate = reconstitute(lineage_config, renewal_file)
         except Exception as e:  # pylint: disable=broad-except
             logger.error("Renewal configuration file %s (cert: %s) "

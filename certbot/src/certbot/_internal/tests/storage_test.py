@@ -1086,10 +1086,16 @@ class DeleteFilesTest(BaseRenewableCertTest):
 
         with pytest.raises(errors.CertStorageError):
             self._call()
+        # A target configuration that cannot be parsed aborts before any
+        # local file is changed; the configuration and its material stay.
         assert os.path.exists(os.path.join(
             self.config.live_dir, "example.org"))
-        assert not os.path.exists(os.path.join(
+        assert os.path.exists(os.path.join(
             self.config.renewal_configs_dir, "example.org.conf"))
+        assert os.path.exists(os.path.join(
+            self.config.config_dir, "archive", "example.org"))
+        assert not os.path.exists(os.path.join(
+            self.config.config_dir, "cleanup", "example.org.json"))
 
     def test_no_renewal_config(self):
         os.remove(self.config_file.filename)

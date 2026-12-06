@@ -4,7 +4,6 @@ import datetime
 import glob
 import logging
 import re
-import shutil
 import stat
 from typing import Any
 from typing import cast
@@ -347,70 +346,16 @@ def _full_live_path(cli_config: configuration.NamespaceConfig, lineagename: str)
 
 
 def delete_files(config: configuration.NamespaceConfig, certname: str) -> None:
-    """Delete all files related to the certificate.
+    """Delete all files related to the certificate lineage ``certname``.
 
-    If some files are not found, ignore them and continue.
+    The actual reference-aware, crash-resumable cleanup lives in
+    :mod:`certbot._internal.cleanup`; this function remains as the stable
+    storage-level entry point used by ``certbot delete`` and the revoke
+    ``--delete-after-revoke`` flow.
     """
-    renewal_filename = renewal_file_for_certname(config, certname)
-    # file exists
-    full_default_archive_dir = full_archive_path(None, config, certname)
-    full_default_live_dir = _full_live_path(config, certname)
-    try:
-        renewal_config = configobj.ConfigObj(
-            renewal_filename, encoding='utf-8', default_encoding='utf-8')
-    except configobj.ConfigObjError:
-        # config is corrupted
-        logger.error("Could not parse %s. You may wish to manually "
-            "delete the contents of %s and %s.", renewal_filename,
-            full_default_live_dir, full_default_archive_dir)
-        raise errors.CertStorageError(
-            "error parsing {0}".format(renewal_filename))
-    finally:
-        # we couldn't read it, but let's at least delete it
-        # if this was going to fail, it already would have.
-        os.remove(renewal_filename)
-        logger.info("Removed %s", renewal_filename)
-
-    # cert files and (hopefully) live directory
-    # it's not guaranteed that the files are in our default storage
-    # structure. so, first delete the cert files.
-    directory_names = set()
-    for kind in ALL_FOUR:
-        link = renewal_config.get(kind)
-        try:
-            os.remove(link)
-            logger.debug("Removed %s", link)
-        except OSError:
-            logger.debug("Unable to delete %s", link)
-        directory = os.path.dirname(link)
-        directory_names.add(directory)
-
-    # if all four were in the same directory, and the only thing left
-    # is the README file (or nothing), delete that directory.
-    # this will be wrong in very few but some cases.
-    if len(directory_names) == 1:
-        # delete the README file
-        directory = directory_names.pop()
-        readme_path = os.path.join(directory, README)
-        try:
-            os.remove(readme_path)
-            logger.debug("Removed %s", readme_path)
-        except OSError:
-            logger.debug("Unable to delete %s", readme_path)
-        # if it's now empty, delete the directory
-        try:
-            os.rmdir(directory) # only removes empty directories
-            logger.debug("Removed %s", directory)
-        except OSError:
-            logger.debug("Unable to remove %s; may not be empty.", directory)
-
-    # archive directory
-    try:
-        archive_path = full_archive_path(renewal_config, config, certname)
-        shutil.rmtree(archive_path)
-        logger.debug("Removed %s", archive_path)
-    except OSError:
-        logger.debug("Unable to remove %s", archive_path)
+    # Imported lazily to avoid an import cycle (cleanup imports storage).
+    from certbot._internal import cleanup
+    cleanup.delete_certificate(config, certname)
 
 
 class RenewableCert(interfaces.RenewableCert):
