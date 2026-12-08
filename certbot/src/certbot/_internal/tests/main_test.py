@@ -1088,7 +1088,20 @@ class MainTest(test_util.ConfigTestCase):
             args += ["--user-agent", ua]
             self._call_no_clientmock(args)
             acme_net.assert_called_once_with(mock.ANY, account=mock.ANY, verify_ssl=True,
-                user_agent=ua, alg=jose.RS256)
+                user_agent=ua, alg=jose.RS256, allowed_origin=None)
+
+    @mock.patch('certbot._internal.log.post_arg_parse_setup')
+    @mock.patch('certbot._internal.main._init_le_client')
+    def test_certonly_acme_origin_only_rejection_exits_nonzero(self, mock_init, _):
+        """When --acme-origin-only rejects an ACME request during issuance,
+        the error propagates out of main(), so the command exits non-zero."""
+        from acme import errors as acme_errors
+        mock_init.return_value.obtain_and_enroll_certificate.side_effect = \
+            acme_errors.ClientError('not on the origin of the ACME directory URL')
+        with pytest.raises(acme_errors.ClientError):
+            self._call_no_clientmock(
+                ['certonly', '--standalone', '--acme-origin-only',
+                 '-d', 'example.com', '-m', 'none@none.com', '--agree-tos'])
 
     @mock.patch('certbot._internal.main.plug_sel.record_chosen_plugins')
     @mock.patch('certbot._internal.main.plug_sel.pick_installer')

@@ -56,6 +56,7 @@ CLI_DEFAULTS: Dict[str, Any] = dict(  # pylint: disable=use-dict-literal
     debug=False,
     debug_challenges=False,
     no_verify_ssl=False,
+    acme_origin_only=False,
     http01_port=challenges.HTTP01Response.PORT,
     http01_address="",
     https_port=443,

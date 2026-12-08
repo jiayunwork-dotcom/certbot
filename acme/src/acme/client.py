@@ -6,15 +6,19 @@ import http.client as http_client
 import logging
 import math
 import random
+import threading
 import time
 from typing import Any
 from typing import cast
+from typing import FrozenSet
 from typing import List
 from typing import Mapping
 from typing import Optional
 from typing import Set
 from typing import Tuple
 from typing import Union
+from urllib.parse import urljoin
+from urllib.parse import urlsplit
 
 from cryptography import x509
 
@@ -32,6 +36,60 @@ from acme import messages
 logger = logging.getLogger(__name__)
 
 DEFAULT_NETWORK_TIMEOUT = 45
+
+# Maximum number of redirect hops a single ClientNetwork call will follow
+# when an allowed origin is configured.
+MAX_REDIRECT_HOPS = 3
+
+# Redirect status codes that GET and HEAD requests follow when an allowed
+# origin is configured. The request method is preserved across hops.
+_GET_HEAD_REDIRECT_STATUSES: FrozenSet[int] = frozenset([301, 302, 303, 307, 308])
+
+# Redirect status codes that signed POST requests follow when an allowed
+# origin is configured. The JWS payload is re-signed with a fresh nonce for
+# the redirect target URL on each hop.
+_POST_REDIRECT_STATUSES: FrozenSet[int] = frozenset([307, 308])
+
+
+def _parse_directory_url(url: str) -> Tuple[str, int]:
+    """Parse and validate an ACME directory URL.
+
+    A valid directory URL is an absolute HTTPS URL with a host, no user
+    information, no fragment, and, if a port is explicitly present, a port
+    in the range 1-65535.
+
+    :param str url: the URL to parse
+
+    :returns: the lowercased host name and port of the URL, with the port
+        defaulting to 443 when not explicitly present
+    :rtype: tuple
+
+    :raises ValueError: if the URL is not a valid ACME directory URL
+
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError as error:
+        raise ValueError(f"Invalid ACME directory URL {url!r}: {error}") from error
+    if parts.scheme != 'https':
+        raise ValueError(
+            f"Invalid ACME directory URL {url!r}: scheme must be 'https'")
+    if not parts.hostname:
+        raise ValueError(f"Invalid ACME directory URL {url!r}: no host")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(
+            f"Invalid ACME directory URL {url!r}: user information is not allowed")
+    if parts.fragment:
+        raise ValueError(
+            f"Invalid ACME directory URL {url!r}: fragment is not allowed")
+    try:
+        port = parts.port
+    except ValueError as error:
+        raise ValueError(f"Invalid ACME directory URL {url!r}: {error}") from error
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(
+            f"Invalid ACME directory URL {url!r}: port {port} is out of range")
+    return parts.hostname.lower(), port if port is not None else 443
 
 
 class ClientV2:
@@ -612,19 +670,38 @@ class ClientNetwork:
     :param bool verify_ssl: Whether to verify certificates on SSL connections.
     :param str user_agent: String to send as User-Agent header.
     :param int timeout: Timeout for requests.
+    :param str allowed_origin: Optional ACME directory URL. When given, every
+            request sent by this ClientNetwork must target a valid HTTPS URL on
+            the same origin (host names compared case-insensitively, ports
+            compared with 443 as the default) as this URL, otherwise
+            `.errors.ClientError` is raised and no request is sent. Redirects
+            are followed manually, at most `MAX_REDIRECT_HOPS` per call: GET
+            and HEAD follow 301, 302, 303, 307, and 308 preserving the method,
+            while signed POSTs only follow 307 and 308, re-signing the payload
+            with a fresh nonce for the redirect target URL. Each redirect
+            target must be on the allowed origin as well.
+
+    :raises ValueError: if `allowed_origin` is not a valid ACME directory URL.
     """
     def __init__(self, key: Optional[jose.JWK] = None,
                  account: Optional[messages.RegistrationResource] = None,
                  alg: jose.JWASignature = jose.RS256, verify_ssl: bool = True,
-                 user_agent: str = 'acme-python', timeout: int = DEFAULT_NETWORK_TIMEOUT) -> None:
+                 user_agent: str = 'acme-python', timeout: int = DEFAULT_NETWORK_TIMEOUT,
+                 allowed_origin: Optional[str] = None) -> None:
         self.key = key
         self.account = account
         self.alg = alg
         self.verify_ssl = verify_ssl
         self._nonces: Set[str] = set()
+        self._nonces_lock = threading.Lock()
         self.user_agent = user_agent
         self.session = requests.Session()
         self._default_timeout = timeout
+        self.allowed_origin: Optional[str] = None
+        self._allowed_origin_parts: Optional[Tuple[str, int]] = None
+        if allowed_origin is not None:
+            self._allowed_origin_parts = _parse_directory_url(allowed_origin)
+            self.allowed_origin = allowed_origin
         adapter = HTTPAdapter()
 
         self.session.mount("http://", adapter)
@@ -723,6 +800,28 @@ class ClientNetwork:
 
         return response
 
+    def _check_target(self, url: str) -> None:
+        """Check that a request target complies with the allowed origin.
+
+        The URL must itself be a valid ACME directory-style URL and be on
+        the same origin as the configured allowed origin.
+
+        :param str url: the URL about to be requested
+
+        :raises .ClientError: if the URL is invalid or not on the allowed
+            origin
+
+        """
+        assert self._allowed_origin_parts is not None
+        try:
+            host, port = _parse_directory_url(url)
+        except ValueError as error:
+            raise errors.ClientError(str(error)) from error
+        if (host, port) != self._allowed_origin_parts:
+            raise errors.ClientError(
+                f"Request to {url!r} is not allowed: it is not on the origin of "
+                f"the ACME directory URL {self.allowed_origin!r}")
+
     def _send_request(self, method: str, url: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Send HTTP request.
 
@@ -734,12 +833,20 @@ class ClientNetwork:
         :param str url: URL for the new `requests.Request` object
 
         :raises requests.exceptions.RequestException: in case of any problems
+        :raises .ClientError: if an allowed origin is configured and `url`
+            is not on it; no request is sent in that case
 
         :returns: HTTP Response
         :rtype: `requests.Response`
 
 
         """
+        if self._allowed_origin_parts is not None:
+            self._check_target(url)
+            # Redirects are followed manually by the caller so that each
+            # redirect target is checked against the allowed origin and
+            # signed POSTs can be re-signed for their new URL.
+            kwargs['allow_redirects'] = False
         if method == "POST":
             logger.debug('Sending POST request to %s:\n%s',
                           url, kwargs['data'])
@@ -771,6 +878,53 @@ class ClientNetwork:
                      debug_content)
         return response
 
+    def _send_request_following_redirects(self, method: str,
+                                          redirect_statuses: FrozenSet[int],
+                                          url: str, *args: Any, **kwargs: Any
+                                          ) -> requests.Response:
+        """Send a request, manually following redirects.
+
+        Redirect responses with a status code in `redirect_statuses` are
+        followed, preserving the request method, with a relative `Location`
+        header resolved against the URL of the request that returned the
+        redirect. At most `MAX_REDIRECT_HOPS` redirects are followed.
+
+        :param str method: method for the new `requests.Request` object
+        :param redirect_statuses: set of HTTP status codes to follow
+        :param str url: URL for the new `requests.Request` object
+
+        :raises .ClientError: if a redirect response has an empty or missing
+            `Location` header, if a redirect status code not in
+            `redirect_statuses` is received, or if too many redirects are
+            encountered
+
+        :returns: HTTP Response
+        :rtype: `requests.Response`
+
+        """
+        hops = 0
+        while True:
+            response = self._send_request(method, url, *args, **kwargs)
+            if response.status_code in redirect_statuses:
+                location = response.headers.get('Location')
+                if not location:
+                    raise errors.ClientError(
+                        f'Redirect (HTTP {response.status_code}) from {url} did '
+                        'not include a Location header')
+                if hops >= MAX_REDIRECT_HOPS:
+                    raise errors.ClientError(
+                        f'Too many redirects (more than {MAX_REDIRECT_HOPS}) '
+                        f'requesting {url}')
+                new_url = urljoin(url, location)
+                logger.debug('Following redirect from %s to %s', url, new_url)
+                url = new_url
+                hops += 1
+                continue
+            if 300 <= response.status_code < 400:
+                raise errors.ClientError(
+                    f'Unexpected HTTP {response.status_code} response from {url}')
+            return response
+
     def head(self, *args: Any, **kwargs: Any) -> requests.Response:
         """Send HEAD request without checking the response.
 
@@ -779,13 +933,20 @@ class ClientNetwork:
         messages2.Error will be raised by the server.
 
         """
+        if self._allowed_origin_parts is not None:
+            return self._send_request_following_redirects(
+                'HEAD', _GET_HEAD_REDIRECT_STATUSES, *args, **kwargs)
         return self._send_request('HEAD', *args, **kwargs)
 
     def get(self, url: str, content_type: str = JSON_CONTENT_TYPE,
             **kwargs: Any) -> requests.Response:
         """Send GET request and check response."""
-        return self._check_response(
-            self._send_request('GET', url, **kwargs), content_type=content_type)
+        if self._allowed_origin_parts is not None:
+            response = self._send_request_following_redirects(
+                'GET', _GET_HEAD_REDIRECT_STATUSES, url, **kwargs)
+        else:
+            response = self._send_request('GET', url, **kwargs)
+        return self._check_response(response, content_type=content_type)
 
     def _add_nonce(self, response: requests.Response) -> None:
         if self.REPLAY_NONCE_HEADER in response.headers:
@@ -795,12 +956,20 @@ class ClientNetwork:
             except jose.DeserializationError as error:
                 raise errors.BadNonce(nonce, error)
             logger.debug('Storing nonce: %s', nonce)
-            self._nonces.add(decoded_nonce)
+            with self._nonces_lock:
+                self._nonces.add(decoded_nonce)
         else:
             raise errors.MissingNonce(response)
 
     def _get_nonce(self, url: str, new_nonce_url: str) -> str:
-        if not self._nonces:
+        while True:
+            with self._nonces_lock:
+                if self._nonces:
+                    return self._nonces.pop()
+            # Fetch a fresh nonce without holding the lock so that a
+            # concurrent request waiting on the CA does not prevent other
+            # requests from making progress. Loop afterwards in case another
+            # thread consumed the nonce we just stored.
             logger.debug('Requesting fresh nonce')
             if new_nonce_url is None:
                 response = self.head(url)
@@ -808,7 +977,6 @@ class ClientNetwork:
                 # request a new nonce from the acme newNonce endpoint
                 response = self._check_response(self.head(new_nonce_url), content_type=None)
             self._add_nonce(response)
-        return self._nonces.pop()
 
     def post(self, *args: Any, **kwargs: Any) -> requests.Response:
         """POST object wrapped in `.JWS` and check response.
@@ -817,6 +985,8 @@ class ClientNetwork:
         be retried once.
 
         """
+        if self._allowed_origin_parts is not None:
+            return self._post_with_redirects(*args, **kwargs)
         try:
             return self._post_once(*args, **kwargs)
         except messages.Error as error:
@@ -824,6 +994,65 @@ class ClientNetwork:
                 logger.debug('Retrying request after error:\n%s', error)
                 return self._post_once(*args, **kwargs)
             raise
+
+    def _store_nonce(self, response: requests.Response) -> None:
+        """Store the response's Replay-Nonce, if it carries one."""
+        try:
+            self._add_nonce(response)
+        except errors.MissingNonce:
+            pass
+
+    def _post_with_redirects(self, url: str, obj: jose.JSONDeSerializable,
+                             content_type: str = JOSE_CONTENT_TYPE,
+                             **kwargs: Any) -> requests.Response:
+        """POST while an allowed origin is configured.
+
+        Only 307 and 308 redirects are followed; the object is re-signed
+        with a fresh nonce for each new URL. A badNonce error causes the
+        request to be re-signed with a fresh nonce and retried once at the
+        URL that reported the error, with the redirect hop count carried
+        over.
+
+        """
+        new_nonce_url = kwargs.pop('new_nonce_url', None)
+        if not self.key:
+            raise errors.Error("acme.ClientNetwork with no private key can't POST.")
+        kwargs.setdefault('headers', {'Content-Type': content_type})
+        hops = 0
+        bad_nonce_retried = False
+        while True:
+            data = self._wrap_in_jws(obj, self._get_nonce(url, new_nonce_url), url)
+            response = self._send_request('POST', url, data=data, **kwargs)
+            if response.status_code in _POST_REDIRECT_STATUSES:
+                location = response.headers.get('Location')
+                if not location:
+                    raise errors.ClientError(
+                        f'Redirect (HTTP {response.status_code}) from {url} did '
+                        'not include a Location header')
+                if hops >= MAX_REDIRECT_HOPS:
+                    raise errors.ClientError(
+                        f'Too many redirects (more than {MAX_REDIRECT_HOPS}) '
+                        f'posting to {url}')
+                self._store_nonce(response)
+                new_url = urljoin(url, location)
+                logger.debug('Following redirect from %s to %s', url, new_url)
+                url = new_url
+                hops += 1
+                continue
+            if 300 <= response.status_code < 400:
+                raise errors.ClientError(
+                    f'Unexpected HTTP {response.status_code} response from {url}')
+            try:
+                response = self._check_response(response, content_type=content_type)
+            except messages.Error as error:
+                if error.code == 'badNonce' and not bad_nonce_retried:
+                    logger.debug('Retrying request after error:\n%s', error)
+                    bad_nonce_retried = True
+                    self._store_nonce(response)
+                    continue
+                raise
+            self._add_nonce(response)
+            return response
 
     def _post_once(self, url: str, obj: jose.JSONDeSerializable,
                    content_type: str = JOSE_CONTENT_TYPE, **kwargs: Any) -> requests.Response:

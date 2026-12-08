@@ -67,13 +67,18 @@ def create_acme_client(config: configuration.NamespaceConfig,
             raise errors.NotSupportedError(
                 "No matching signing algorithm can be found for the key"
             )
-    net = acme_client.ClientNetwork(key, alg=alg, account=regr,
-                                    verify_ssl=(not config.no_verify_ssl),
-                                    user_agent=determine_user_agent(config))
 
     server = config.server
     if server_override:
         server = server_override
+    # When --acme-origin-only is in effect, restrict all ACME requests to the
+    # origin of the directory URL this client is being built for.
+    allowed_origin = server if getattr(config, 'acme_origin_only', False) else None
+    net = acme_client.ClientNetwork(key, alg=alg, account=regr,
+                                    verify_ssl=(not config.no_verify_ssl),
+                                    user_agent=determine_user_agent(config),
+                                    allowed_origin=allowed_origin)
+
     directory = acme_client.ClientV2.get_directory(server, net)
     return acme_client.ClientV2(directory, net)
 

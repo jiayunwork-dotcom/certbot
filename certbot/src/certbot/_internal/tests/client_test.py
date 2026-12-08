@@ -57,6 +57,49 @@ class DetermineUserAgentTest(test_util.ConfigTestCase):
         real_value_check(platform.python_version(), ua)
 
 
+class CreateAcmeClientTest(test_util.ConfigTestCase):
+    """Tests for certbot._internal.client.create_acme_client."""
+
+    def setUp(self):
+        super().setUp()
+        self.config.server = 'https://acme.example.com/directory'
+
+    def _create(self, **kwargs):
+        from certbot._internal.client import create_acme_client
+        with mock.patch('certbot._internal.client.acme_client.ClientNetwork') as mock_net:
+            with mock.patch('certbot._internal.client.acme_client.ClientV2.get_directory'):
+                create_acme_client(self.config, **kwargs)
+        return mock_net
+
+    def test_allowed_origin_unset_by_default(self):
+        mock_net = self._create()
+        assert mock_net.call_args[1]['allowed_origin'] is None
+
+    def test_allowed_origin_uses_selected_server(self):
+        self.config.acme_origin_only = True
+        mock_net = self._create()
+        assert mock_net.call_args[1]['allowed_origin'] == \
+            'https://acme.example.com/directory'
+
+    def test_allowed_origin_uses_server_override(self):
+        # ARI checks build a client for the cert's original directory URL via
+        # server_override; the restriction must follow that URL.
+        self.config.acme_origin_only = True
+        mock_net = self._create(server_override='https://ari.example.com/directory')
+        assert mock_net.call_args[1]['allowed_origin'] == \
+            'https://ari.example.com/directory'
+
+    def test_allowed_origin_invalid_server_raises_value_error(self):
+        # an invalid directory URL is rejected by the real ClientNetwork
+        # constructor before any network request is made
+        self.config.acme_origin_only = True
+        from certbot._internal.client import create_acme_client
+        with mock.patch('certbot._internal.client.acme_client.ClientV2.get_directory'):
+            with pytest.raises(ValueError):
+                create_acme_client(self.config,
+                                   server_override='http://insecure.example.com/directory')
+
+
 class RegisterTest(test_util.ConfigTestCase):
     """Tests for certbot._internal.client.register."""
 

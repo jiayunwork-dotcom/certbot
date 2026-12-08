@@ -1,0 +1,14 @@
+Added `--acme-origin-only` to `certbot certonly` and `certbot renew`, and an
+`allowed_origin` parameter to `acme.client.ClientNetwork`.
+
+With `--acme-origin-only`, all ACME requests are restricted to the origin
+(host and port) of the ACME directory URL in use: issuance uses the directory
+selected with `--server`, while ARI renewal checks use the directory the
+certificate was originally issued from. Requests to any other origin,
+including cross-origin redirects, fail with `acme.errors.ClientError` before
+anything is sent. Issuance failures caused by the restriction make the
+command exit non-zero, while a rejected ARI lookup falls back to deciding
+about renewal without ARI. In the `acme` library, pass the directory URL as
+`allowed_origin` to `acme.client.ClientNetwork` to enable the same
+restriction, including redirect following with re-signed POSTs and
+nonce-safe concurrent POSTs.

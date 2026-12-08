@@ -282,6 +282,22 @@ class ParseTest(unittest.TestCase):
         assert_set_by_user_with_value(namespace, 'must_staple', True)
         assert_value_and_source(namespace, 'staple', True, ArgumentSource.RUNTIME)
 
+    def test_acme_origin_only_flag(self):
+        namespace = self.parse(['certonly'])
+        assert_value_and_source(namespace, 'acme_origin_only', False,
+                                ArgumentSource.DEFAULT)
+
+        for verb in ('certonly', 'renew'):
+            namespace = self.parse([verb, '--acme-origin-only'])
+            assert_set_by_user_with_value(namespace, 'acme_origin_only', True)
+
+    def test_acme_origin_only_help(self):
+        for verb in ('certonly', 'renew'):
+            out = self._help_output(['--help', verb])
+            assert '--acme-origin-only' in out
+        out = self._help_output(['--help', 'revoke'])
+        assert '--acme-origin-only' not in out
+
     def test_must_staple_and_staple_ocsp_flags(self):
         namespace = self.parse(['--must-staple', '--staple-ocsp'])
         assert_set_by_user_with_value(namespace, 'must_staple', True)

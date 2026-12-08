@@ -3,8 +3,10 @@
 import copy
 import datetime
 import http.client as http_client
+import itertools
 import json
 import sys
+import threading
 from typing import Dict
 import unittest
 from unittest import mock
@@ -23,6 +25,7 @@ from acme._internal.tests import messages_test
 from acme._internal.tests import test_util
 from acme.client import ClientNetwork
 from acme.client import ClientV2
+from acme.client import MAX_REDIRECT_HOPS
 
 CERT_SAN_PEM = test_util.load_vector('cert-san.pem')
 CSR_MIXED_PEM = test_util.load_vector('csr-mixed.pem')
@@ -1062,6 +1065,500 @@ class ClientNetworkWithMockedResponseTest(unittest.TestCase):
             self.net.post('uri', "body")
         assert self.response == self.net.get(
             'uri', content_type=self.content_type, bar='baz')
+
+
+class ClientNetworkAllowedOriginTest(unittest.TestCase):
+    """Tests for acme.client.ClientNetwork restricted to an allowed origin."""
+
+    DIRECTORY_URL = 'https://example.com/directory'
+
+    def setUp(self):
+        self._nonce_counter = itertools.count()
+
+    def _make_net(self, allowed_origin=DIRECTORY_URL):
+        net = ClientNetwork(key=KEY, alg=jose.RS256, allowed_origin=allowed_origin)
+        net.session = mock.MagicMock()
+        return net
+
+    def _fresh_nonce(self):
+        return jose.b64encode(
+            f'nonce{next(self._nonce_counter)}'.encode()).decode()
+
+    @staticmethod
+    def _response(status_code=http_client.OK, headers=None, jobj=None):
+        response = mock.MagicMock()
+        response.status_code = status_code
+        response.ok = 200 <= status_code < 400
+        response.headers = dict(headers) if headers else {}
+        response.json.return_value = jobj if jobj is not None else {}
+        return response
+
+    def _nonce_response(self):
+        return self._response(
+            headers={ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()})
+
+    def _mock_responses(self, net, *responses):
+        """Queue responses for non-HEAD requests made through net.session.
+
+        HEAD requests (nonce fetches) are answered with a fresh Replay-Nonce.
+        """
+        queue = list(responses)
+        def request(method, url, *args, **kwargs):
+            # pylint: disable=unused-argument
+            if method == 'HEAD':
+                return self._nonce_response()
+            if not queue:
+                raise AssertionError(f'unexpected {method} request to {url}')
+            return queue.pop(0)
+        net.session.request.side_effect = request
+
+    @staticmethod
+    def _requested_urls(net):
+        return [call.args[1] for call in net.session.request.call_args_list]
+
+    def test_init_valid_allowed_origin(self):
+        for url in ['https://example.com/directory',
+                    'https://EXAMPLE.com/directory',
+                    'https://example.com:443/directory',
+                    'https://example.com:8443/directory',
+                    'https://example.com:65535/directory',
+                    'https://127.0.0.1/directory',
+                    'https://example.com/directory?query=1']:
+            net = ClientNetwork(key=KEY, allowed_origin=url)
+            assert net.allowed_origin == url
+
+    def test_init_invalid_allowed_origin(self):
+        for url in ['http://example.com/directory',  # not HTTPS
+                    'https:///directory',  # no host
+                    'example.com/directory',  # no scheme
+                    'https://user@example.com/directory',  # user info
+                    'https://user:pass@example.com/directory',  # user info
+                    'https://example.com/directory#fragment',  # fragment
+                    'https://example.com:0/directory',  # port too small
+                    'https://example.com:65536/directory',  # port too big
+                    'https://example.com:notaport/directory',
+                    '']:
+            with pytest.raises(ValueError):
+                ClientNetwork(key=KEY, allowed_origin=url)
+
+    def test_get_same_origin_allowed(self):
+        net = self._make_net()
+        self._mock_responses(net, self._response())
+        assert net.get('https://example.com/other').status_code == http_client.OK
+        net.session.request.assert_called_once()
+        method, url = net.session.request.call_args[0][:2]
+        assert (method, url) == ('GET', 'https://example.com/other')
+        # redirects must not be followed by requests itself
+        assert net.session.request.call_args[1]['allow_redirects'] is False
+
+    def test_same_origin_host_case_and_default_port(self):
+        # host names are compared case-insensitively and a missing port
+        # means 443
+        for allowed_origin, target in [
+                ('https://EXAMPLE.com/directory', 'https://example.com/other'),
+                ('https://example.com/directory', 'https://EXAMPLE.com/other'),
+                ('https://example.com:443/directory', 'https://example.com/other'),
+                ('https://example.com/directory', 'https://example.com:443/other'),
+                ('https://example.com:8443/directory',
+                 'https://example.com:8443/other')]:
+            net = self._make_net(allowed_origin)
+            self._mock_responses(net, self._response())
+            assert net.get(target).status_code == http_client.OK
+
+    def test_get_different_origin_rejected(self):
+        net = self._make_net()
+        for url in ['https://other.com/directory',  # different host
+                    'https://example.com:8443/directory',  # different port
+                    'http://example.com/directory',  # not HTTPS
+                    'https://user@example.com/directory',  # user info
+                    'https://example.com/directory#fragment',  # fragment
+                    'https://example.com:0/directory',  # invalid port
+                    'not-a-url']:
+            with pytest.raises(errors.ClientError):
+                net.get(url)
+        net.session.request.assert_not_called()
+
+    def test_head_different_origin_rejected(self):
+        net = self._make_net()
+        with pytest.raises(errors.ClientError):
+            net.head('https://other.com/new-nonce')
+        net.session.request.assert_not_called()
+
+    def test_post_different_origin_rejected(self):
+        net = self._make_net()
+        self._mock_responses(net)
+        with pytest.raises(errors.ClientError):
+            net.post('https://other.com/new-order', MockJSONDeSerializable('foo'),
+                     new_nonce_url='https://example.com/new-nonce')
+        # the nonce fetch may happen, but nothing is ever sent to the
+        # rejected target
+        for url in self._requested_urls(net):
+            assert 'other.com' not in url
+
+    def test_get_directory_different_origin_rejected(self):
+        net = self._make_net()
+        with pytest.raises(errors.ClientError):
+            ClientV2.get_directory('https://other.com/directory', net)
+        net.session.request.assert_not_called()
+
+    def test_get_directory_same_origin_allowed(self):
+        net = self._make_net()
+        self._mock_responses(net, self._response(jobj=DIRECTORY_V2.to_json()))
+        directory = ClientV2.get_directory(self.DIRECTORY_URL, net)
+        assert directory.to_partial_json() == DIRECTORY_V2.to_partial_json()
+
+    def test_get_follows_redirects(self):
+        for status in (301, 302, 303, 307, 308):
+            net = self._make_net()
+            self._mock_responses(
+                net,
+                self._response(status, {'Location': 'https://example.com/next'}),
+                self._response())
+            response = net.get('https://example.com/start')
+            assert response.status_code == http_client.OK
+            calls = net.session.request.call_args_list
+            assert [c.args[0] for c in calls] == ['GET', 'GET']
+            assert [c.args[1] for c in calls] == [
+                'https://example.com/start', 'https://example.com/next']
+
+    def test_head_follows_redirect_preserving_method(self):
+        net = self._make_net()
+        net.session.request.side_effect = [
+            self._response(302, {'Location': 'https://example.com/next'}),
+            self._response(),
+        ]
+        net.head('https://example.com/start')
+        calls = net.session.request.call_args_list
+        assert [c.args[0] for c in calls] == ['HEAD', 'HEAD']
+        assert [c.args[1] for c in calls] == [
+            'https://example.com/start', 'https://example.com/next']
+
+    def test_get_relative_redirect_resolved_against_request_url(self):
+        net = self._make_net()
+        net.session.request.side_effect = [
+            self._response(301, {'Location': '../next'}),
+            self._response(302, {'Location': 'last'}),
+            self._response(),
+        ]
+        net.get('https://example.com/acme/start')
+        assert self._requested_urls(net) == [
+            'https://example.com/acme/start',
+            'https://example.com/next',
+            'https://example.com/last']
+
+    def test_get_cross_origin_redirect_rejected(self):
+        net = self._make_net()
+        self._mock_responses(
+            net,
+            self._response(301, {'Location': 'https://other.com/next'}))
+        with pytest.raises(errors.ClientError):
+            net.get('https://example.com/start')
+        # only the initial request was sent; the redirect target was not
+        net.session.request.assert_called_once()
+
+    def test_get_redirect_without_location_rejected(self):
+        for headers in ({}, {'Location': ''}):
+            net = self._make_net()
+            self._mock_responses(net, self._response(301, headers))
+            with pytest.raises(errors.ClientError):
+                net.get('https://example.com/start')
+
+    def test_get_other_3xx_rejected(self):
+        for status in (300, 304):
+            net = self._make_net()
+            self._mock_responses(net, self._response(status))
+            with pytest.raises(errors.ClientError):
+                net.get('https://example.com/start')
+
+    def test_get_too_many_redirects_rejected(self):
+        net = self._make_net()
+        redirects = [self._response(
+            301, {'Location': f'https://example.com/hop{i}'})
+            for i in range(MAX_REDIRECT_HOPS + 1)]
+        self._mock_responses(net, *redirects)
+        with pytest.raises(errors.ClientError):
+            net.get('https://example.com/start')
+        # the initial request plus MAX_REDIRECT_HOPS hops were attempted
+        assert net.session.request.call_count == 1 + MAX_REDIRECT_HOPS
+
+    def _spy_on_signing(self, net):
+        signs = []
+        real_wrap = net._wrap_in_jws  # pylint: disable=protected-access
+        def wrap(obj, nonce, url):
+            signs.append((obj, nonce, url))
+            return real_wrap(obj, nonce, url)
+        net._wrap_in_jws = mock.MagicMock(  # pylint: disable=protected-access
+            side_effect=wrap)
+        return signs
+
+    def test_post_follows_redirect_resigning(self):
+        for status in (307, 308):
+            net = self._make_net()
+            signs = self._spy_on_signing(net)
+            obj = MockJSONDeSerializable('foo')
+            self._mock_responses(
+                net,
+                self._response(status, {
+                    'Location': 'https://example.com/final',
+                    ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()}),
+                self._response(
+                    headers={ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()}))
+            response = net.post('https://example.com/start', obj,
+                                new_nonce_url='https://example.com/new-nonce')
+            assert response.status_code == http_client.OK
+            # the same payload was re-signed for each URL, with a fresh
+            # nonce every time
+            assert [url for _, _, url in signs] == [
+                'https://example.com/start', 'https://example.com/final']
+            assert all(signed_obj is obj for signed_obj, _, _ in signs)
+            nonces = [nonce for _, nonce, _ in signs]
+            assert len(set(nonces)) == len(nonces)
+
+    def test_post_other_redirect_statuses_rejected(self):
+        for status in (301, 302, 303):
+            net = self._make_net()
+            self._mock_responses(
+                net,
+                self._response(status, {'Location': 'https://example.com/next'}))
+            with pytest.raises(errors.ClientError):
+                net.post('https://example.com/start', MockJSONDeSerializable('foo'),
+                         new_nonce_url='https://example.com/new-nonce')
+
+    def test_post_redirect_without_location_rejected(self):
+        for headers in ({}, {'Location': ''}):
+            net = self._make_net()
+            self._mock_responses(net, self._response(307, headers))
+            with pytest.raises(errors.ClientError):
+                net.post('https://example.com/start', MockJSONDeSerializable('foo'),
+                         new_nonce_url='https://example.com/new-nonce')
+
+    def test_post_too_many_redirects_rejected(self):
+        net = self._make_net()
+        redirects = [self._response(307, {
+            'Location': f'https://example.com/hop{i}',
+            ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()})
+            for i in range(MAX_REDIRECT_HOPS + 1)]
+        self._mock_responses(net, *redirects)
+        with pytest.raises(errors.ClientError):
+            net.post('https://example.com/start', MockJSONDeSerializable('foo'),
+                     new_nonce_url='https://example.com/new-nonce')
+        posts = [c for c in net.session.request.call_args_list
+                 if c.args[0] == 'POST']
+        assert len(posts) == 1 + MAX_REDIRECT_HOPS
+
+    def test_post_bad_nonce_retried_once_at_error_url(self):
+        net = self._make_net()
+        signs = self._spy_on_signing(net)
+        obj = MockJSONDeSerializable('foo')
+        bad_nonce = messages.Error.with_code('badNonce', detail='bad').to_json()
+        self._mock_responses(
+            net,
+            # redirect to the URL that will report the badNonce error
+            self._response(307, {
+                'Location': 'https://example.com/final',
+                ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()}),
+            self._response(
+                http_client.BAD_REQUEST,
+                {ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()},
+                bad_nonce),
+            self._response(
+                headers={ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()}))
+        response = net.post('https://example.com/start', obj,
+                            new_nonce_url='https://example.com/new-nonce')
+        assert response.status_code == http_client.OK
+        # the retry was re-signed with a new nonce at the URL that reported
+        # the error
+        assert [url for _, _, url in signs] == [
+            'https://example.com/start',
+            'https://example.com/final',
+            'https://example.com/final']
+        nonces = [nonce for _, nonce, _ in signs]
+        assert len(set(nonces)) == len(nonces)
+
+    def test_post_bad_nonce_retried_only_once(self):
+        net = self._make_net()
+        bad_nonce = messages.Error.with_code('badNonce', detail='bad').to_json()
+        self._mock_responses(
+            net,
+            self._response(
+                http_client.BAD_REQUEST,
+                {ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()},
+                bad_nonce),
+            self._response(
+                http_client.BAD_REQUEST,
+                {ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()},
+                bad_nonce))
+        with pytest.raises(messages.Error):
+            net.post('https://example.com/start', MockJSONDeSerializable('foo'),
+                     new_nonce_url='https://example.com/new-nonce')
+        posts = [c for c in net.session.request.call_args_list
+                 if c.args[0] == 'POST']
+        assert len(posts) == 2
+
+    def test_post_bad_nonce_retry_keeps_counting_hops(self):
+        net = self._make_net()
+        bad_nonce = messages.Error.with_code('badNonce', detail='bad').to_json()
+        redirect = lambda i: self._response(307, {
+            'Location': f'https://example.com/hop{i}',
+            ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()})
+        self._mock_responses(
+            net,
+            redirect(1),  # hop 1
+            redirect(2),  # hop 2
+            self._response(  # badNonce: retry at this URL, hops carry over
+                http_client.BAD_REQUEST,
+                {ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()},
+                bad_nonce),
+            redirect(3),  # hop 3
+            redirect(4))  # hop 4 exceeds the limit
+        with pytest.raises(errors.ClientError):
+            net.post('https://example.com/start', MockJSONDeSerializable('foo'),
+                     new_nonce_url='https://example.com/new-nonce')
+
+    @mock.patch('acme.client.datetime')
+    def test_renewal_time_cross_origin_ari_rejected(self, dt_mock):
+        # A renewalInfo URL on a different origin than the directory must
+        # not be contacted; the ARI lookup fails without a request to it.
+        utc_now = datetime.datetime(2025, 3, 15, tzinfo=datetime.timezone.utc)
+        dt_mock.datetime.now.return_value = utc_now
+        dt_mock.timedelta = datetime.timedelta
+
+        net = self._make_net()
+        directory = messages.Directory({
+            'renewalInfo': 'https://other.com/acme/renewal-info',
+        })
+        client = ClientV2(directory, net)
+        cert_pem = make_cert_for_renewal(
+            not_before=datetime.datetime(2025, 3, 12, 00, 00, 00),
+            not_after=datetime.datetime(2025, 3, 20, 00, 00, 00),
+        )
+        with pytest.raises(errors.ARIError) as exception_info:
+            client.renewal_time(cert_pem)
+        assert isinstance(exception_info.value.__cause__, errors.ClientError)
+        net.session.request.assert_not_called()
+
+    @mock.patch('acme.client.datetime')
+    def test_renewal_time_same_origin_ari_allowed(self, dt_mock):
+        utc_now = datetime.datetime(2025, 3, 15, tzinfo=datetime.timezone.utc)
+        dt_mock.datetime.now.return_value = utc_now
+        dt_mock.timedelta = datetime.timedelta
+
+        net = self._make_net()
+        directory = messages.Directory({
+            'renewalInfo': 'https://example.com/acme/renewal-info',
+        })
+        client = ClientV2(directory, net)
+        cert_pem = make_cert_for_renewal(
+            not_before=datetime.datetime(2025, 3, 12, 00, 00, 00),
+            not_after=datetime.datetime(2025, 3, 20, 00, 00, 00),
+        )
+        self._mock_responses(net, self._response(jobj={
+            "suggestedWindow": {
+                "start": "2025-03-14T01:01:01Z",
+                "end": "2025-03-14T01:01:01Z",
+            },
+        }))
+        t, _ = client.renewal_time(cert_pem)
+        assert t == datetime.datetime(2025, 3, 14, 1, 1, 1,
+                                      tzinfo=datetime.timezone.utc)
+        net.session.request.assert_called_once()
+        assert net.session.request.call_args[0][1].startswith(
+            'https://example.com/acme/renewal-info/')
+
+
+class ClientNetworkConcurrentPostTest(unittest.TestCase):
+    """Tests for nonce handling of concurrent ClientNetwork POSTs."""
+
+    def setUp(self):
+        self.net = ClientNetwork(key=KEY, alg=jose.RS256)
+        self._nonce_counter = itertools.count()
+        self.signed_nonces = []
+        self._signs_lock = threading.Lock()
+        real_wrap = self.net._wrap_in_jws  # pylint: disable=protected-access
+        def wrap(obj, nonce, url):
+            with self._signs_lock:
+                self.signed_nonces.append(nonce)
+            return real_wrap(obj, nonce, url)
+        self.net._wrap_in_jws = wrap  # pylint: disable=protected-access
+
+    def _fresh_nonce(self):
+        return jose.b64encode(
+            f'nonce{next(self._nonce_counter)}'.encode()).decode()
+
+    def _ok_response(self):
+        response = mock.MagicMock(ok=True, status_code=http_client.OK)
+        response.headers = {ClientNetwork.REPLAY_NONCE_HEADER: self._fresh_nonce()}
+        response.json.return_value = {}
+        return response
+
+    def test_concurrent_posts_do_not_share_nonces(self):
+        self.net._send_request = mock.MagicMock(  # pylint: disable=protected-access
+            side_effect=lambda *args, **kwargs: self._ok_response())
+
+        thread_errors = []
+        def do_post():
+            try:
+                self.net.post('https://example.com/new-order',
+                              MockJSONDeSerializable('foo'))
+            except Exception as error:  # pylint: disable=broad-except
+                thread_errors.append(error)
+
+        threads = [threading.Thread(target=do_post) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+            assert not thread.is_alive()
+
+        assert not thread_errors
+        # every send used its own nonce
+        assert len(self.signed_nonces) == len(threads)
+        assert len(set(self.signed_nonces)) == len(threads)
+
+    def test_post_completes_while_other_post_waits(self):
+        first_post_started = threading.Event()
+        second_post_done = threading.Event()
+
+        def send_request(method, url, *args, **kwargs):
+            # pylint: disable=unused-argument
+            if method == 'POST' and 'first' in url:
+                first_post_started.set()
+                # If nonce handling were serialized across the whole
+                # request, the second POST could never finish while the
+                # first one is still waiting for the CA here.
+                assert second_post_done.wait(timeout=30)
+            return self._ok_response()
+
+        self.net._send_request = mock.MagicMock(  # pylint: disable=protected-access
+            side_effect=send_request)
+
+        thread_errors = []
+        def do_post(url, done_event=None):
+            try:
+                self.net.post(url, MockJSONDeSerializable('foo'))
+                if done_event is not None:
+                    done_event.set()
+            except Exception as error:  # pylint: disable=broad-except
+                thread_errors.append(error)
+
+        first = threading.Thread(
+            target=do_post, args=('https://example.com/first',))
+        second = threading.Thread(
+            target=do_post, args=('https://example.com/second', second_post_done))
+        first.start()
+        try:
+            assert first_post_started.wait(timeout=30)
+            second.start()
+            second.join(timeout=30)
+            assert not second.is_alive()
+        finally:
+            second_post_done.set()  # unblock the first POST in case of failure
+            second.join(timeout=30)
+        first.join(timeout=30)
+        assert not first.is_alive()
+
+        assert not thread_errors
+        assert len(set(self.signed_nonces)) == 2
 
 
 if __name__ == '__main__':

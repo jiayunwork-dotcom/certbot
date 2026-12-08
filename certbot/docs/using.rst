@@ -1129,6 +1129,33 @@ uses the ``requests`` library, which does not use the operating system trusted r
 Make sure that ``REQUESTS_CA_BUNDLE`` is set globally in the environment and not only on
 the CLI, or scheduled renewal will not succeed.
 
+.. _acme-origin-only:
+
+Restricting ACME requests to the CA's origin
+============================================
+
+When talking to a private CA, you may want to make sure Certbot only ever
+sends ACME requests to that CA and never to any other host. The
+``--acme-origin-only`` flag, supported by the ``certonly`` and ``renew``
+subcommands, restricts every ACME request to the origin (host and port) of
+the ACME directory URL in use::
+
+  certbot certonly --standalone -d example.com \
+      --server https://ca.example.com/acme/directory --acme-origin-only
+
+  certbot renew --acme-origin-only
+
+With this flag set, issuance uses the directory selected with ``--server``,
+while ACME Renewal Information (ARI) checks during renewal use the directory
+the certificate was originally issued from. Any request that would leave
+that origin — including a redirect to another host or port, or a directory
+that points its ARI endpoint elsewhere — fails instead of being sent.
+Issuance failures caused by this restriction make the command exit with a
+non-zero status, while a rejected ARI lookup simply falls back to deciding
+about renewal without ARI. The flag is remembered in the certificate's
+renewal configuration, so later ``certbot renew`` runs keep the restriction
+without having to repeat it.
+
 
 Lock Files
 ==========

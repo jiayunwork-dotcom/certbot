@@ -216,6 +216,77 @@ class RenewalTest(test_util.ConfigTestCase):
         renewal.reconstitute(lineage_config, rc_path)
         assert lineage_config.key_type == 'rsa'
 
+    @mock.patch.object(configuration.NamespaceConfig, 'set_by_user')
+    def test_acme_origin_only_restored(self, mock_set_by_user):
+        mock_set_by_user.return_value = False
+
+        from certbot._internal import renewal
+        renewal.restore_required_config_elements(
+            self.config, {'acme_origin_only': 'True'})
+        assert self.config.acme_origin_only is True
+
+        renewal.restore_required_config_elements(
+            self.config, {'acme_origin_only': 'False'})
+        assert self.config.acme_origin_only is False
+
+    def test_ari_origin_restriction_falls_back(self):
+        """With --acme-origin-only, an ARI endpoint on another origin must not
+        be contacted; the renewal decision falls back to the non-ARI logic."""
+        from acme import messages as acme_messages
+        from certbot._internal import client as certbot_client
+        from certbot._internal import renewal
+
+        self.config.acme_origin_only = True
+        ari_server = 'https://ari.example.com/directory'
+        # the directory served by the cert's original ACME server advertises
+        # a renewalInfo URL on a different origin
+        directory = acme_messages.Directory({
+            'renewalInfo': 'https://other.example.org/renewal-info',
+        })
+
+        mock_rc = mock.MagicMock()
+        mock_rc.server = ari_server
+        mock_rc.autorenewal_is_enabled.return_value = True
+        mock_rc.ocsp_revoked.return_value = False
+        mock_rc.configuration = {"renew_before_expiry": None}
+
+        created_nets = []
+        real_create_acme_client = certbot_client.create_acme_client
+        def create_acme_client(config, **kwargs):
+            acme = real_create_acme_client(config, **kwargs)
+            created_nets.append(acme.net)
+            acme.net.session = mock.MagicMock()
+            return acme
+
+        # a certificate past its default (non-ARI) renewal time, so that the
+        # fallback logic decides to renew it
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        cert_pem = make_cert_with_lifetime(now - datetime.timedelta(days=6), 7)
+
+        with tempfile.NamedTemporaryFile() as tmp_cert:
+            tmp_cert.close()  # close now because of compatibility issues on Windows
+            with open(tmp_cert.name, 'wb') as c:
+                c.write(cert_pem)
+            mock_rc.version.return_value = tmp_cert.name
+
+            acme_clients = {}
+            with mock.patch('certbot._internal.client.create_acme_client') as mock_create:
+                mock_create.side_effect = create_acme_client
+                with mock.patch('certbot._internal.client.acme_client.ClientV2.get_directory',
+                                return_value=directory) as mock_get_directory:
+                    with mock.patch('certbot._internal.renewal.logger') as mock_logger:
+                        assert renewal.should_autorenew(self.config, mock_rc, acme_clients)
+
+        # the ARI client was built for the cert's original directory URL and
+        # restricted to its origin
+        mock_create.assert_called_once_with(mock.ANY, server_override=ari_server)
+        mock_get_directory.assert_called_once_with(ari_server, mock.ANY)
+        assert created_nets[0].allowed_origin == ari_server
+        # the cross-origin renewalInfo URL was rejected without any request
+        # being sent, and the ARI check was skipped with a warning
+        created_nets[0].session.request.assert_not_called()
+        assert any('ARI' in call.args[0] for call in mock_logger.warning.call_args_list)
+
     @test_util.patch_display_util()
     @mock.patch.object(configuration.NamespaceConfig, 'set_by_user')
     @mock.patch('certbot._internal.client.create_acme_client')
@@ -244,6 +315,28 @@ class RenewalTest(test_util.ConfigTestCase):
         expected_server = "https://acme-staging-v02.api.letsencrypt.org/directory"
         assert expected_server != config.server
         assert mock_acme_from_config.call_args[0][0].server == expected_server
+
+    @test_util.patch_display_util()
+    @mock.patch.object(configuration.NamespaceConfig, 'set_by_user')
+    @mock.patch('certbot._internal.main.renew_cert')
+    def test_renew_origin_rejection_exits_nonzero(self, mock_renew_cert,
+                                                  mock_set_by_user, unused_mock_display):
+        """If --acme-origin-only rejects an ACME request during renewal, the
+        renewal fails and the command exits non-zero."""
+        from certbot._internal import renewal
+        mock_set_by_user.return_value = False
+        mock_renew_cert.side_effect = acme_errors.ClientError(
+            'not on the origin of the ACME directory URL')
+        self.config.acme_origin_only = True
+        self.config.renew_by_default = True
+
+        test_util.make_lineage(self.config.config_dir, 'sample-renewal.conf', ec=False)
+        config = configuration.NamespaceConfig(self.config)
+
+        with mock.patch('time.sleep'):
+            with pytest.raises(errors.Error, match='1 renew failure'):
+                renewal.handle_renewal_request(config)
+        mock_renew_cert.assert_called_once()
 
     @test_util.patch_display_util()
     @mock.patch('acme.client.ClientNetwork.get')

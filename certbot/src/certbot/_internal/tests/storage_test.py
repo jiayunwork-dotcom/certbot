@@ -113,6 +113,26 @@ class RelevantValuesTest(unittest.TestCase):
         expected_relevant_values = self.values.copy()
         assert self._call(self.values) == expected_relevant_values
 
+    def test_acme_origin_only_saved(self):
+        self.mock_config.set_by_user.return_value = True
+
+        self.values["acme_origin_only"] = True
+        expected_relevant_values = self.values.copy()
+
+        assert self._call(self.values) == expected_relevant_values
+
+    def test_acme_origin_only_with_real_parser(self):
+        from certbot._internal.storage import relevant_values
+        from certbot._internal.plugins import disco
+        from certbot._internal import cli
+
+        PLUGINS = disco.PluginsRegistry.find_all()
+        namespace = cli.prepare_and_parse_args(PLUGINS, ['--acme-origin-only'])
+        assert relevant_values(namespace)['acme_origin_only'] is True
+
+        namespace = cli.prepare_and_parse_args(PLUGINS, [])
+        assert 'acme_origin_only' not in relevant_values(namespace)
+
 class BaseRenewableCertTest(test_util.ConfigTestCase):
     """Base class for setting up Renewable Cert tests.
 

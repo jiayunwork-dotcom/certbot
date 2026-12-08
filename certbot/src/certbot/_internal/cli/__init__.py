@@ -288,6 +288,16 @@ def prepare_and_parse_args(plugins: plugins_disco.PluginsRegistry, args: List[st
         help=config_help("no_verify_ssl"),
         default=flag_default("no_verify_ssl"))
     helpful.add(
+        ["certonly", "renew"], "--acme-origin-only", action="store_true",
+        dest="acme_origin_only", default=flag_default("acme_origin_only"),
+        help="Restrict all ACME requests to the origin (host and port) of the "
+             "ACME directory URL in use, refusing to send requests anywhere "
+             "else. Issuance uses the directory selected with --server, while "
+             "ACME Renewal Information (ARI) checks during renewal use the "
+             "directory the certificate was originally issued from. Requests "
+             "to any other origin, including cross-origin redirects, fail "
+             "instead of being sent.")
+    helpful.add(
         ["testing", "standalone", "manual"], "--http-01-port", type=int,
         dest="http01_port",
         default=flag_default("http01_port"), help=config_help("http01_port"))
